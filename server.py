@@ -838,11 +838,17 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
         self._reject_write_method()
 
     def _reject_write_method(self) -> None:
+        try:
+            content_length = int(self.headers.get("Content-Length", "0"))
+        except ValueError:
+            content_length = 0
+        if 0 < content_length <= 65536:
+            self.rfile.read(content_length)
         self._send_error_json(
             HTTPStatus.METHOD_NOT_ALLOWED,
             "method_not_allowed",
             "该服务仅提供只读 GET 接口。",
-            extra_headers={"Allow": "GET"},
+            extra_headers={"Allow": "GET", "Connection": "close"},
         )
 
     def _handle_health(self) -> None:

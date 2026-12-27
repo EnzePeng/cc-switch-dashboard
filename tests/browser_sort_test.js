@@ -4,7 +4,12 @@ const { chromium } = require("playwright-core");
 
 const CLI_URL = process.argv.slice(2).find((argument) => argument.startsWith("http://") || argument.startsWith("https://"));
 const BASE_URL = CLI_URL || process.env.CCS_TEST_URL || "http://127.0.0.1:8787";
-const OUTPUT_DIR = path.resolve(__dirname, "..", "verification");
+const SCREENSHOT_ARGUMENT = process.argv.slice(2).find((argument) => argument.startsWith("--screenshots="));
+const OUTPUT_DIR = path.resolve(
+  SCREENSHOT_ARGUMENT
+    ? SCREENSHOT_ARGUMENT.slice("--screenshots=".length)
+    : process.env.CCS_SCREENSHOT_DIR || path.join(__dirname, "..", "verification"),
+);
 const CHROME_CANDIDATES = [
   process.env.CHROME_PATH,
   "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe",
@@ -551,7 +556,7 @@ async function setDocumentVisibility(page, hidden) {
     console.log("PASS: 5-minute and 1-hour rolling API metadata and trend buckets");
     console.log("PASS: live-window sorting, cache rates, cache reads, and responsive layout");
     console.log("PASS: 30-second and 60-second timers, reset, hidden pause, and visible refresh");
-    console.log("PASS: screenshots verification/rolling-5m-mobile.png and verification/rolling-1h-desktop.png");
+    console.log(`PASS: screenshots ${path.join(OUTPUT_DIR, "rolling-5m-mobile.png")} and ${path.join(OUTPUT_DIR, "rolling-1h-desktop.png")}`);
   } finally {
     await browser.close();
   }

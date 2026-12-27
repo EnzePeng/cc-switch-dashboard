@@ -18,21 +18,112 @@
 - 移动端优先布局，无横向滚动；SVG 图表无需悬停，并适配减少动画设置。
 - 加载、空数据、参数错误和数据库连接错误状态。
 
-## 快速启动
+## 持久运行（推荐）
 
-1. 确认 CC Switch 已运行并已产生请求日志。
-2. 双击 `start-dashboard.bat`，或在 PowerShell 中运行：
+Orca 工具的终端和子进程可能随聊天或会话清理而结束。需要跨 Orca 回合持续运行时，请使用
+Windows Task Scheduler 的按需任务，而不是让前台 `python server.py` 成为 Orca 子进程。
+
+任务使用当前登录用户、`Limited` 权限和 `Interactive` 登录类型，不创建登录触发器，不需要
+管理员权限，也不会在开机或登录时自动启动。关闭任务时会停止服务；注销 Windows 会结束这个
+用户级交互任务。
+
+### 安装与启动
+
+确认 CC Switch 已运行并已产生请求日志，然后在本目录打开 PowerShell：
+
+```powershell
+.\dashboard-task.bat install
+.\dashboard-task.bat start
+```
+
+`install` 只注册或更新按需任务，不启动服务。`start` 会先检查
+`http://127.0.0.1:8787/api/health`：
+
+- 已在运行时不重复启动、不重新绑定端口。
+- 端口被其他程序占用时拒绝启动并报告占用 PID。
+- 未安装任务时提示先执行 `install`。
+
+如果状态为 `running-unmanaged`，说明已有前台或旧 Orca 子进程占用 8787。先从前台窗口停止它，
+再执行持久任务的 `start`；管理器不会为了抢占端口而结束一个来源不明的进程。
+
+任务动作保存的是当前工作树的绝对路径。移动或删除该工作树后，需要在新位置重新执行 `install`。
+
+服务默认监听 `0.0.0.0:8787`。启动后的常用地址：
+
+- 桌面：`http://127.0.0.1:8787`
+- 局域网：`http://<本机局域网 IPv4>:8787`
+
+`dashboard-task.bat start` 会打印当前桌面和局域网 URL。
+
+### 状态
+
+```powershell
+.\dashboard-task.bat status
+```
+
+机器可读状态：
+
+```powershell
+powershell.exe -NoProfile -ExecutionPolicy Bypass `
+  -File .\manage-dashboard.ps1 -Action status -Json
+```
+
+正常持久运行时，状态应包含：
+
+- `status: "running-task-managed"`
+- `managedByTaskScheduler: true`
+- `taskSchedulerAncestor: true`
+- 进程链形如 `python.exe -> powershell.exe -> svchost.exe (Task Scheduler)`
+- `listener.parentProcessId` 等于运行时记录中的 `runnerPid`
+
+这可用于确认服务不是 Orca 终端、Codex 工具 shell 或其他短生命周期父进程的子进程。也可
+手动运行：
+
+```powershell
+Get-ScheduledTask -TaskName CCSwitchUsageDashboard |
+  Select-Object TaskName,State,Principal,Triggers
+```
+
+`status` 仅在 `running-task-managed` 时返回退出码 `0`；其他状态返回非零，便于脚本监控。
+
+### 停止与卸载
+
+```powershell
+.\dashboard-task.bat stop
+.\dashboard-task.bat uninstall
+```
+
+`stop` 会停止任务并确认 8787 端口上的看板不再响应；若 Task Scheduler 停止包装进程后 Python
+仍短暂存活，脚本只会清理与当前运行时记录匹配的监听进程。`uninstall` 会停止并删除任务、
+删除 `runtime.json`，但保留日志以便排查。
+
+### 日志与退出原因
+
+日志目录：`%LOCALAPPDATA%\CCSwitchDashboard\logs`
+
+- `server.out.log`: Python 启动信息和 URL。
+- `server.err.log`: 请求日志、Python 错误和 traceback。
+- `launcher.log`: 任务包装器的 `runner_started`、`server_process_started`、
+  `server_process_exited`、`runner_failure`、`stop_requested` 等事件。
+- `%LOCALAPPDATA%\CCSwitchDashboard\runtime.json`: 当前任务包装器 PID、Python PID、端口和状态。
+
+据此区分：
+
+- `server_process_exited ... exitCode=非零`: 应用启动失败或异常退出。
+- `runner_failure`: 包装器无法找到 Python、端口冲突或启动进程失败。
+- 运行时仍标记 `running`、没有退出事件、任务已停止:
+  状态脚本报告 `terminated-externally-or-task-stopped`，表示进程很可能被外部结束或任务被停止。
+
+## 前台调试
+
+仍可双击 `start-dashboard.bat`，或直接运行：
 
 ```powershell
 python server.py
 ```
 
-默认监听 `0.0.0.0:8787`。启动窗口会打印：
-
-- 桌面 URL，例如 `http://127.0.0.1:8787`
-- 一个或多个局域网 URL，例如 `http://192.168.1.20:8787`
-
-手机与电脑连接同一 Wi-Fi 后，在手机浏览器打开局域网 URL。按 `Ctrl+C` 停止服务。
+该模式会占用当前终端，按 `Ctrl+C` 停止，适合开发调试，但不保证在 Orca 清理子进程后继续运行。
+手机与电脑连接同一 Wi-Fi 后，可访问启动时打印的局域网 URL。
 
 ## 环境变量
 
@@ -50,6 +141,9 @@ python server.py
 ```
 
 端口被占用时，服务会明确退出并提示修改 `CCS_DASHBOARD_PORT`。
+
+持久任务使用安装时的固定监听参数，默认 `0.0.0.0:8787`；上述前台环境变量示例只影响直接运行
+`python server.py` 的进程。设置用户级 `CCS_DB_PATH` 后，按需任务会继承该用户环境。
 
 ## 局域网与防火墙
 
@@ -168,7 +262,7 @@ python -m unittest discover -s tests -v
 
 测试覆盖日期/汇率验证、上海时区边界、包含式结束日期、日期补齐、Token 语义、模型/客户端/
 每日聚合、聚合缓存命中率、5 分钟/1 小时滚动边界、滚动桶零填充、窗口参数验证、HTTP 错误、
-API 健康检查和 SQLite 写入拒绝。
+API 健康检查、SQLite 写入拒绝，以及持久启动脚本的 Task Scheduler 配置校验。
 
 金额/Token 排序使用 Playwright 浏览器测试（Node.js 18 或更高版本）。开发依赖仅用于测试，
 不影响服务运行时：
@@ -203,6 +297,9 @@ frontend/styles.css       移动端优先样式
 frontend/app.js           交互、格式化和本地 SVG 图表
 tests/test_server.py      自动化测试
 tests/browser_sort_test.js 缓存指标与模型排序浏览器测试
+tests/test_launcher_scripts.py 持久启动脚本测试
 package.json              Playwright 开发依赖与浏览器测试命令
+dashboard-task.bat        安装/启动/状态/停止/卸载入口
+manage-dashboard.ps1      Task Scheduler 与隐藏服务包装器
 verification/             手机与桌面浏览器截图
 ```
