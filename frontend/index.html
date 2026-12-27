@@ -36,11 +36,23 @@
     <section class="period-section" aria-label="统计周期">
       <div class="period-bar">
         <div class="period-buttons" id="period-buttons" role="group" aria-label="选择统计周期">
-          <button class="period-button is-active" type="button" data-period="today" aria-pressed="true">今天</button>
-          <button class="period-button" type="button" data-period="7d" aria-pressed="false">7 天</button>
-          <button class="period-button" type="button" data-period="30d" aria-pressed="false">30 天</button>
-          <button class="period-button" type="button" data-period="month" aria-pressed="false">本月</button>
-          <button class="period-button" type="button" data-period="custom" aria-pressed="false">自定义</button>
+          <div class="period-group period-live-group" role="group" aria-label="实时窗口">
+            <span class="period-group-label">实时</span>
+            <div class="period-button-row period-live-buttons">
+              <button class="period-button" type="button" data-period="5m" aria-pressed="false">最近 5 分钟</button>
+              <button class="period-button" type="button" data-period="1h" aria-pressed="false">最近 1 小时</button>
+            </div>
+          </div>
+          <div class="period-group period-calendar-group" role="group" aria-label="日历范围">
+            <span class="period-group-label">日期</span>
+            <div class="period-button-row period-calendar-buttons">
+              <button class="period-button is-active" type="button" data-period="today" aria-pressed="true">今天</button>
+              <button class="period-button" type="button" data-period="7d" aria-pressed="false">7 天</button>
+              <button class="period-button" type="button" data-period="30d" aria-pressed="false">30 天</button>
+              <button class="period-button" type="button" data-period="month" aria-pressed="false">本月</button>
+              <button class="period-button" type="button" data-period="custom" aria-pressed="false">自定义</button>
+            </div>
+          </div>
         </div>
         <button class="icon-button refresh-button" id="refresh-button" type="button" aria-label="刷新用量数据" title="刷新用量数据">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" aria-hidden="true">
@@ -190,7 +202,7 @@
           <section class="panel trend-panel" aria-labelledby="trend-heading">
             <div class="panel-heading">
               <div>
-                <p class="section-label">时间序列</p>
+                <p class="section-label" id="trend-kicker">时间序列</p>
                 <h2 id="trend-heading">每日趋势</h2>
               </div>
               <div class="chart-legend" aria-label="图例">
@@ -205,7 +217,7 @@
               </svg>
             </div>
             <details class="chart-details">
-              <summary>查看每日数据</summary>
+              <summary id="trend-details-summary">查看每日数据</summary>
               <div class="daily-list" id="daily-list"></div>
             </details>
           </section>

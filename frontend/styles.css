@@ -199,9 +199,44 @@ h2 {
 .period-buttons {
   display: grid;
   flex: 1 1 auto;
-  grid-template-columns: repeat(5, minmax(0, 1fr));
+  grid-template-rows: repeat(2, minmax(0, 1fr));
+  min-width: 0;
+  gap: 4px;
+}
+
+.period-group {
+  display: grid;
+  grid-template-columns: 30px minmax(0, 1fr);
+  align-items: center;
+  min-width: 0;
+  gap: 4px;
+}
+
+.period-group + .period-group {
+  padding-top: 4px;
+  border-top: 1px solid var(--line);
+}
+
+.period-group-label {
+  color: var(--teal);
+  font-size: 10px;
+  font-weight: 750;
+  line-height: 1.2;
+  text-align: center;
+}
+
+.period-button-row {
+  display: grid;
   min-width: 0;
   gap: 3px;
+}
+
+.period-live-buttons {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+}
+
+.period-calendar-buttons {
+  grid-template-columns: repeat(5, minmax(0, 1fr));
 }
 
 .period-button {
@@ -213,15 +248,17 @@ h2 {
   background: transparent;
   color: var(--muted-strong);
   cursor: pointer;
-  font-size: 13px;
+  font-size: 11px;
   font-weight: 670;
   white-space: nowrap;
   transition: background-color 150ms ease, color 150ms ease;
 }
 
-.period-button:hover {
-  background: var(--surface-soft);
-  color: var(--ink);
+@media (hover: hover) {
+  .period-button:hover {
+    background: var(--surface-soft);
+    color: var(--ink);
+  }
 }
 
 .period-button.is-active {
@@ -240,6 +277,10 @@ h2 {
   background: var(--surface-soft);
   color: var(--teal);
   cursor: pointer;
+}
+
+.refresh-button {
+  align-self: center;
 }
 
 .icon-button:hover {
@@ -1183,6 +1224,28 @@ main {
     grid-template-columns: minmax(140px, 1fr) auto minmax(140px, 1fr) auto;
   }
 
+  .period-buttons {
+    grid-template-rows: 1fr;
+    grid-template-columns: minmax(240px, 0.75fr) minmax(0, 1.6fr);
+    gap: 10px;
+  }
+
+  .period-group {
+    grid-template-columns: 34px minmax(0, 1fr);
+    gap: 6px;
+  }
+
+  .period-group + .period-group {
+    padding-top: 0;
+    padding-left: 10px;
+    border-top: 0;
+    border-left: 1px solid var(--line);
+  }
+
+  .period-button {
+    font-size: 12px;
+  }
+
   .custom-apply {
     grid-column: auto;
     width: auto;
@@ -1375,7 +1438,7 @@ main {
   .period-button {
     padding-right: 2px;
     padding-left: 2px;
-    font-size: 12px;
+    font-size: 11px;
   }
 
   .icon-button {

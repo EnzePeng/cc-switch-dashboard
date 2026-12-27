@@ -9,6 +9,7 @@ import socket
 import sqlite3
 import sys
 import traceback
+from dataclasses import dataclass
 from datetime import date, datetime, time, timedelta, timezone
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 from http import HTTPStatus
@@ -36,6 +37,20 @@ MIN_RATE = Decimal("0.0001")
 MAX_RATE = Decimal("1000")
 MAX_RANGE_DAYS = 366
 MIN_SUPPORTED_DATE = date(1970, 1, 1)
+ROLLING_WINDOWS = {
+    "5m": {
+        "label": "最近 5 分钟",
+        "duration_seconds": 5 * 60,
+        "bucket_seconds": 30,
+        "auto_refresh_seconds": 30,
+    },
+    "1h": {
+        "label": "最近 1 小时",
+        "duration_seconds": 60 * 60,
+        "bucket_seconds": 5 * 60,
+        "auto_refresh_seconds": 60,
+    },
+}
 DATE_PATTERN = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 FRONTEND_DIR = Path(__file__).resolve().parent / "frontend"
 
@@ -67,6 +82,15 @@ class ApiValidationError(ValueError):
         self.code = code
         self.message = message
         self.status = status
+
+
+@dataclass(frozen=True)
+class UsageRequest:
+    mode: str
+    rate: Decimal
+    start_date: Optional[date] = None
+    end_date: Optional[date] = None
+    window: Optional[str] = None
 
 
 def utc_now() -> datetime:
@@ -174,6 +198,59 @@ def parse_usage_query(
     rate_text = _single_query_value(params, "rate", "美元兑人民币汇率", required=False)
     start_date, end_date = validate_date_range(start_text or "", end_text or "", now)
     return start_date, end_date, parse_rate(rate_text)
+
+
+def normalize_captured_now(now: Optional[datetime] = None) -> datetime:
+    captured = now or utc_now()
+    if captured.tzinfo is None:
+        captured = captured.replace(tzinfo=timezone.utc)
+    return captured.astimezone(timezone.utc).replace(microsecond=0)
+
+
+def parse_usage_request(
+    params: Mapping[str, Sequence[str]],
+    now: Optional[datetime] = None,
+) -> UsageRequest:
+    window_text = _single_query_value(
+        params,
+        "window",
+        "滚动时间窗口",
+        required=False,
+    )
+    rate_text = _single_query_value(
+        params,
+        "rate",
+        "美元兑人民币汇率",
+        required=False,
+    )
+
+    if window_text is not None:
+        if "start" in params or "end" in params:
+            raise ApiValidationError(
+                "conflicting_parameters",
+                "window 不能与 start 或 end 日历参数同时使用。",
+            )
+        if window_text not in ROLLING_WINDOWS:
+            supported = "、".join(ROLLING_WINDOWS)
+            raise ApiValidationError(
+                "invalid_window",
+                f"不支持的滚动窗口，可选值为 {supported}。",
+            )
+        return UsageRequest(
+            mode="rolling",
+            rate=parse_rate(rate_text),
+            window=window_text,
+        )
+
+    start_text = _single_query_value(params, "start", "开始日期")
+    end_text = _single_query_value(params, "end", "结束日期")
+    start_date, end_date = validate_date_range(start_text or "", end_text or "", now)
+    return UsageRequest(
+        mode="calendar",
+        rate=parse_rate(rate_text),
+        start_date=start_date,
+        end_date=end_date,
+    )
 
 
 def date_epochs(start_date: date, end_date: date) -> Tuple[int, int]:
@@ -290,6 +367,102 @@ WITH ranged AS (
 """
 
 
+def _query_summary_aggregates(
+    connection: sqlite3.Connection,
+    start_epoch: int,
+    end_epoch: int,
+    rate: Decimal,
+) -> Tuple[Dict[str, Any], Decimal, List[Dict[str, Any]], List[Dict[str, Any]], sqlite3.Row]:
+    totals_row = connection.execute(
+        USAGE_CTE
+        + """
+        SELECT
+            COUNT(*) AS request_count,
+            SUM(CASE WHEN status_code BETWEEN 200 AND 299 THEN 1 ELSE 0 END)
+                AS success_count,
+            COALESCE(SUM(normalized_input_tokens), 0) AS input_tokens,
+            COALESCE(SUM(output_tokens), 0) AS output_tokens,
+            COALESCE(SUM(cache_read_tokens), 0) AS cache_read_tokens,
+            COALESCE(SUM(cache_creation_tokens), 0) AS cache_creation_tokens,
+            COALESCE(SUM(cost_usd), 0) AS cost_usd,
+            MAX(created_at) AS latest_request_at
+        FROM ranged
+        """,
+        (start_epoch, end_epoch),
+    ).fetchone()
+
+    total_cost = _decimal(totals_row["cost_usd"])
+    totals = _bucket_from_row(totals_row, rate, total_cost)
+    totals.pop("share", None)
+
+    model_rows = connection.execute(
+        USAGE_CTE
+        + """
+        SELECT
+            model,
+            COUNT(*) AS request_count,
+            SUM(CASE WHEN status_code BETWEEN 200 AND 299 THEN 1 ELSE 0 END)
+                AS success_count,
+            COALESCE(SUM(normalized_input_tokens), 0) AS input_tokens,
+            COALESCE(SUM(output_tokens), 0) AS output_tokens,
+            COALESCE(SUM(cache_read_tokens), 0) AS cache_read_tokens,
+            COALESCE(SUM(cache_creation_tokens), 0) AS cache_creation_tokens,
+            COALESCE(SUM(cost_usd), 0) AS cost_usd
+        FROM ranged
+        GROUP BY model
+        ORDER BY cost_usd DESC, request_count DESC, model COLLATE NOCASE
+        """,
+        (start_epoch, end_epoch),
+    ).fetchall()
+    by_model = [
+        {"model": row["model"], **_bucket_from_row(row, rate, total_cost)}
+        for row in model_rows
+    ]
+
+    app_rows = connection.execute(
+        USAGE_CTE
+        + """
+        SELECT
+            app_type,
+            COUNT(*) AS request_count,
+            SUM(CASE WHEN status_code BETWEEN 200 AND 299 THEN 1 ELSE 0 END)
+                AS success_count,
+            COALESCE(SUM(normalized_input_tokens), 0) AS input_tokens,
+            COALESCE(SUM(output_tokens), 0) AS output_tokens,
+            COALESCE(SUM(cache_read_tokens), 0) AS cache_read_tokens,
+            COALESCE(SUM(cache_creation_tokens), 0) AS cache_creation_tokens,
+            COALESCE(SUM(cost_usd), 0) AS cost_usd
+        FROM ranged
+        GROUP BY app_type
+        ORDER BY cost_usd DESC, request_count DESC, app_type COLLATE NOCASE
+        """,
+        (start_epoch, end_epoch),
+    ).fetchall()
+    by_app_type = [
+        {"app_type": row["app_type"], **_bucket_from_row(row, rate, total_cost)}
+        for row in app_rows
+    ]
+    return totals, total_cost, by_model, by_app_type, totals_row
+
+
+def _empty_metrics() -> Dict[str, Any]:
+    return {
+        "request_count": 0,
+        "success_count": 0,
+        "failure_count": 0,
+        "success_rate": None,
+        "input_tokens": 0,
+        "output_tokens": 0,
+        "cache_read_tokens": 0,
+        "cache_creation_tokens": 0,
+        "cache_hit_rate": None,
+        "total_tokens": 0,
+        "cost_usd": 0.0,
+        "cost_cny": 0.0,
+        "share": 0.0,
+    }
+
+
 def aggregate_usage(
     db_path: Path,
     start_date: date,
@@ -300,75 +473,12 @@ def aggregate_usage(
     start_epoch, end_epoch = date_epochs(start_date, end_date)
     connection = connect_readonly(db_path)
     try:
-        totals_row = connection.execute(
-            USAGE_CTE
-            + """
-            SELECT
-                COUNT(*) AS request_count,
-                SUM(CASE WHEN status_code BETWEEN 200 AND 299 THEN 1 ELSE 0 END)
-                    AS success_count,
-                COALESCE(SUM(normalized_input_tokens), 0) AS input_tokens,
-                COALESCE(SUM(output_tokens), 0) AS output_tokens,
-                COALESCE(SUM(cache_read_tokens), 0) AS cache_read_tokens,
-                COALESCE(SUM(cache_creation_tokens), 0) AS cache_creation_tokens,
-                COALESCE(SUM(cost_usd), 0) AS cost_usd,
-                MAX(created_at) AS latest_request_at
-            FROM ranged
-            """,
-            (start_epoch, end_epoch),
-        ).fetchone()
-
-        total_cost = _decimal(totals_row["cost_usd"])
-        totals = _bucket_from_row(totals_row, rate, total_cost)
-        totals.pop("share", None)
-
-        model_rows = connection.execute(
-            USAGE_CTE
-            + """
-            SELECT
-                model,
-                COUNT(*) AS request_count,
-                SUM(CASE WHEN status_code BETWEEN 200 AND 299 THEN 1 ELSE 0 END)
-                    AS success_count,
-                COALESCE(SUM(normalized_input_tokens), 0) AS input_tokens,
-                COALESCE(SUM(output_tokens), 0) AS output_tokens,
-                COALESCE(SUM(cache_read_tokens), 0) AS cache_read_tokens,
-                COALESCE(SUM(cache_creation_tokens), 0) AS cache_creation_tokens,
-                COALESCE(SUM(cost_usd), 0) AS cost_usd
-            FROM ranged
-            GROUP BY model
-            ORDER BY cost_usd DESC, request_count DESC, model COLLATE NOCASE
-            """,
-            (start_epoch, end_epoch),
-        ).fetchall()
-        by_model = [
-            {"model": row["model"], **_bucket_from_row(row, rate, total_cost)}
-            for row in model_rows
-        ]
-
-        app_rows = connection.execute(
-            USAGE_CTE
-            + """
-            SELECT
-                app_type,
-                COUNT(*) AS request_count,
-                SUM(CASE WHEN status_code BETWEEN 200 AND 299 THEN 1 ELSE 0 END)
-                    AS success_count,
-                COALESCE(SUM(normalized_input_tokens), 0) AS input_tokens,
-                COALESCE(SUM(output_tokens), 0) AS output_tokens,
-                COALESCE(SUM(cache_read_tokens), 0) AS cache_read_tokens,
-                COALESCE(SUM(cache_creation_tokens), 0) AS cache_creation_tokens,
-                COALESCE(SUM(cost_usd), 0) AS cost_usd
-            FROM ranged
-            GROUP BY app_type
-            ORDER BY cost_usd DESC, request_count DESC, app_type COLLATE NOCASE
-            """,
-            (start_epoch, end_epoch),
-        ).fetchall()
-        by_app_type = [
-            {"app_type": row["app_type"], **_bucket_from_row(row, rate, total_cost)}
-            for row in app_rows
-        ]
+        totals, total_cost, by_model, by_app_type, totals_row = _query_summary_aggregates(
+            connection,
+            start_epoch,
+            end_epoch,
+            rate,
+        )
 
         daily_rows = connection.execute(
             USAGE_CTE
@@ -400,28 +510,16 @@ def aggregate_usage(
             date_text = current_date.isoformat()
             row = daily_by_date.get(date_text)
             if row is None:
-                row = {
-                    "request_count": 0,
-                    "success_count": 0,
-                    "failure_count": 0,
-                    "success_rate": None,
-                    "input_tokens": 0,
-                    "output_tokens": 0,
-                    "cache_read_tokens": 0,
-                    "cache_creation_tokens": 0,
-                    "cache_hit_rate": None,
-                    "total_tokens": 0,
-                    "cost_usd": 0.0,
-                    "cost_cny": 0.0,
-                    "share": 0.0,
-                }
+                row = _empty_metrics()
             row.pop("share", None)
             daily.append({"date": date_text, **row})
             current_date += timedelta(days=1)
 
         now = generated_at or utc_now()
         return {
+            "mode": "calendar",
             "range": {
+                "mode": "calendar",
                 "start_date": start_date.isoformat(),
                 "end_date": end_date.isoformat(),
                 "days": (end_date - start_date).days + 1,
@@ -446,6 +544,123 @@ def aggregate_usage(
             "by_app_type": by_app_type,
             "daily": daily,
             "generated_at": iso_utc(now),
+            "freshness": {
+                "latest_request_at": epoch_to_iso(totals_row["latest_request_at"]),
+                "database_modified_at": file_modified_at(db_path),
+            },
+        }
+    finally:
+        connection.close()
+
+
+def _rolling_bucket_label(start_epoch: int, window_key: str) -> str:
+    label_time = datetime.fromtimestamp(start_epoch, tz=SHANGHAI_TZ)
+    if window_key == "5m":
+        return label_time.strftime("%H:%M:%S")
+    return label_time.strftime("%H:%M")
+
+
+def aggregate_rolling_usage(
+    db_path: Path,
+    window_key: str,
+    rate: Decimal,
+    now: Optional[datetime] = None,
+) -> Dict[str, Any]:
+    window_config = ROLLING_WINDOWS.get(window_key)
+    if window_config is None:
+        raise ValueError(f"Unsupported rolling window: {window_key}")
+
+    captured_now = normalize_captured_now(now)
+    duration_seconds = int(window_config["duration_seconds"])
+    bucket_seconds = int(window_config["bucket_seconds"])
+    bucket_count = duration_seconds // bucket_seconds
+    end_epoch = int(captured_now.timestamp())
+    start_epoch = end_epoch - duration_seconds
+    start_at = datetime.fromtimestamp(start_epoch, tz=timezone.utc)
+
+    connection = connect_readonly(db_path)
+    try:
+        totals, total_cost, by_model, by_app_type, totals_row = _query_summary_aggregates(
+            connection,
+            start_epoch,
+            end_epoch,
+            rate,
+        )
+        bucket_rows = connection.execute(
+            USAGE_CTE
+            + """
+            SELECT
+                CAST((created_at - ?) / ? AS INTEGER) AS bucket_index,
+                COUNT(*) AS request_count,
+                SUM(CASE WHEN status_code BETWEEN 200 AND 299 THEN 1 ELSE 0 END)
+                    AS success_count,
+                COALESCE(SUM(normalized_input_tokens), 0) AS input_tokens,
+                COALESCE(SUM(output_tokens), 0) AS output_tokens,
+                COALESCE(SUM(cache_read_tokens), 0) AS cache_read_tokens,
+                COALESCE(SUM(cache_creation_tokens), 0) AS cache_creation_tokens,
+                COALESCE(SUM(cost_usd), 0) AS cost_usd
+            FROM ranged
+            GROUP BY bucket_index
+            ORDER BY bucket_index ASC
+            """,
+            (start_epoch, end_epoch, start_epoch, bucket_seconds),
+        ).fetchall()
+
+        buckets_by_index = {
+            int(row["bucket_index"]): _bucket_from_row(row, rate, total_cost)
+            for row in bucket_rows
+        }
+        buckets: List[Dict[str, Any]] = []
+        for index in range(bucket_count):
+            bucket_start_epoch = start_epoch + index * bucket_seconds
+            bucket_end_epoch = bucket_start_epoch + bucket_seconds
+            metrics = buckets_by_index.get(index)
+            if metrics is None:
+                metrics = _empty_metrics()
+            metrics.pop("share", None)
+            buckets.append(
+                {
+                    "start_at": iso_shanghai(
+                        datetime.fromtimestamp(bucket_start_epoch, tz=timezone.utc)
+                    ),
+                    "end_exclusive": iso_shanghai(
+                        datetime.fromtimestamp(bucket_end_epoch, tz=timezone.utc)
+                    ),
+                    "label": _rolling_bucket_label(bucket_start_epoch, window_key),
+                    **metrics,
+                }
+            )
+
+        end_at = datetime.fromtimestamp(end_epoch, tz=timezone.utc)
+        granularity = "30 秒" if window_key == "5m" else "5 分钟"
+        return {
+            "mode": "rolling",
+            "range": {
+                "mode": "rolling",
+                "window": window_key,
+                "label": window_config["label"],
+                "timezone": TIMEZONE_NAME,
+                "start_at": iso_shanghai(start_at),
+                "end_exclusive": iso_shanghai(end_at),
+                "duration_seconds": duration_seconds,
+                "bucket_seconds": bucket_seconds,
+                "bucket_count": bucket_count,
+                "auto_refresh_seconds": window_config["auto_refresh_seconds"],
+            },
+            "conversion": {
+                "usd_to_cny": float(rate),
+                "estimated": True,
+            },
+            "totals": totals,
+            "by_model": by_model,
+            "by_app_type": by_app_type,
+            "trend": {
+                "granularity": granularity,
+                "bucket_seconds": bucket_seconds,
+                "bucket_count": bucket_count,
+                "buckets": buckets,
+            },
+            "generated_at": iso_utc(captured_now),
             "freshness": {
                 "latest_request_at": epoch_to_iso(totals_row["latest_request_at"]),
                 "database_modified_at": file_modified_at(db_path),
@@ -657,8 +872,27 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
     def _handle_usage(self, query: str) -> None:
         try:
             params = parse_qs(query, keep_blank_values=True)
-            start_date, end_date, rate = parse_usage_query(params)
-            payload = aggregate_usage(self.server.db_path, start_date, end_date, rate)
+            captured_now = utc_now()
+            usage_request = parse_usage_request(params, now=captured_now)
+            if usage_request.mode == "rolling":
+                payload = aggregate_rolling_usage(
+                    self.server.db_path,
+                    usage_request.window or "",
+                    usage_request.rate,
+                    now=captured_now,
+                )
+            else:
+                start_date = usage_request.start_date
+                end_date = usage_request.end_date
+                if start_date is None or end_date is None:
+                    raise RuntimeError("Calendar usage request is missing dates")
+                payload = aggregate_usage(
+                    self.server.db_path,
+                    start_date,
+                    end_date,
+                    usage_request.rate,
+                    generated_at=captured_now,
+                )
         except ApiValidationError as exc:
             self._send_error_json(exc.status, exc.code, exc.message)
             return

@@ -16,9 +16,12 @@ from server import (
     ApiValidationError,
     DashboardHTTPServer,
     DashboardRequestHandler,
+    aggregate_rolling_usage,
     aggregate_usage,
     connect_readonly,
     database_meta,
+    normalize_captured_now,
+    parse_usage_request,
     parse_usage_query,
     validate_date_range,
 )
@@ -203,6 +206,54 @@ def create_fixture(path: Path) -> None:
         connection.close()
 
 
+def create_rolling_fixture(path: Path) -> None:
+    rows = [
+        ("hour-before", "codex", "excluded-hour-before", 7777, 0, 0, 0, "7.0",
+         timestamp(2026, 12, 27, 11, 4, 59), 200, 2),
+        ("hour-start", "claude", "delta", 300, 20, 100, 0, "0.005",
+         timestamp(2026, 12, 27, 11, 5, 0), 200, 2),
+        ("five-before", "codex", "included-in-hour", 9999, 0, 5000, 0, "0.5",
+         timestamp(2026, 12, 27, 11, 59, 59), 500, 2),
+        ("five-start", "codex", "alpha", 1000, 100, 600, 20, "0.010",
+         timestamp(2026, 12, 27, 12, 0, 0), 200, 1),
+        ("bucket-zero", "claude", "beta", 100, 50, 50, 25, "0.002",
+         timestamp(2026, 12, 27, 12, 0, 10), 500, 2),
+        ("bucket-one", "codex", "alpha", 20, 5, 0, 0, "0.003",
+         timestamp(2026, 12, 27, 12, 0, 40), 201, 2),
+        ("bucket-five", "codex", "alpha", 200, 20, 150, 0, "0.004",
+         timestamp(2026, 12, 27, 12, 2, 35), 200, 1),
+        ("bucket-nine", "dsh", "gamma", 10, 1, 5, 0, "0.001",
+         timestamp(2026, 12, 27, 12, 4, 59), 500, 2),
+        ("window-end", "codex", "excluded-end", 8888, 0, 0, 0, "8.0",
+         timestamp(2026, 12, 27, 12, 5, 0), 200, 2),
+    ]
+    connection = sqlite3.connect(path)
+    try:
+        connection.executescript(SCHEMA)
+        connection.executemany(
+            """
+            INSERT INTO proxy_request_logs (
+                request_id,
+                provider_id,
+                app_type,
+                model,
+                input_tokens,
+                output_tokens,
+                cache_read_tokens,
+                cache_creation_tokens,
+                total_cost_usd,
+                created_at,
+                status_code,
+                input_token_semantics
+            ) VALUES (?, 'fixture', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            rows,
+        )
+        connection.commit()
+    finally:
+        connection.close()
+
+
 class ValidationTests(unittest.TestCase):
     def setUp(self) -> None:
         self.now = datetime(2026, 12, 27, 8, 0, tzinfo=timezone.utc)
@@ -220,6 +271,66 @@ class ValidationTests(unittest.TestCase):
         self.assertEqual(start, date(2026, 12, 1))
         self.assertEqual(end, date(2026, 12, 27))
         self.assertEqual(rate, Decimal("7.20"))
+
+    def test_rolling_window_query_parses_supported_windows(self) -> None:
+        request = parse_usage_request(
+            {"window": ["5m"], "rate": ["7.35"]},
+            now=self.now,
+        )
+        self.assertEqual(request.mode, "rolling")
+        self.assertEqual(request.window, "5m")
+        self.assertEqual(request.rate, Decimal("7.35"))
+
+        default_rate_request = parse_usage_request({"window": ["1h"]}, now=self.now)
+        self.assertEqual(default_rate_request.window, "1h")
+        self.assertEqual(default_rate_request.rate, Decimal("7.20"))
+
+    def test_rolling_window_validation_rejects_bad_or_conflicting_parameters(self) -> None:
+        self.assert_validation_code(
+            "invalid_window",
+            lambda: parse_usage_request({"window": ["15m"]}, now=self.now),
+        )
+        self.assert_validation_code(
+            "conflicting_parameters",
+            lambda: parse_usage_request(
+                {
+                    "window": ["5m"],
+                    "start": ["2026-12-27"],
+                    "end": ["2026-12-27"],
+                },
+                now=self.now,
+            ),
+        )
+        self.assert_validation_code(
+            "conflicting_parameters",
+            lambda: parse_usage_request(
+                {"window": ["5m"], "end": ["2026-12-27"]},
+                now=self.now,
+            ),
+        )
+        self.assert_validation_code(
+            "duplicate_parameter",
+            lambda: parse_usage_request(
+                {"window": ["5m", "1h"]},
+                now=self.now,
+            ),
+        )
+
+    def test_captured_now_is_utc_second_precision(self) -> None:
+        captured = normalize_captured_now(
+            datetime(
+                2026,
+                12,
+                27,
+                20,
+                5,
+                0,
+                987654,
+                tzinfo=timezone.utc,
+            )
+        )
+        self.assertEqual(captured.microsecond, 0)
+        self.assertEqual(captured.tzinfo, timezone.utc)
 
     def test_malformed_and_impossible_dates_are_rejected(self) -> None:
         cases = [
@@ -420,6 +531,112 @@ class AggregationTests(unittest.TestCase):
         self.assertEqual(before_mtime, self.db_path.stat().st_mtime_ns)
 
 
+class RollingAggregationTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.temp_directory = tempfile.TemporaryDirectory()
+        self.db_path = Path(self.temp_directory.name) / "rolling.db"
+        create_rolling_fixture(self.db_path)
+        self.now = datetime(2026, 12, 27, 12, 5, 0, tzinfo=timezone.utc)
+
+    def tearDown(self) -> None:
+        self.temp_directory.cleanup()
+
+    def test_five_minute_window_boundaries_totals_models_and_buckets(self) -> None:
+        result = aggregate_rolling_usage(
+            self.db_path,
+            "5m",
+            Decimal("7.2"),
+            now=self.now,
+        )
+
+        self.assertEqual(result["mode"], "rolling")
+        self.assertEqual(result["range"]["window"], "5m")
+        self.assertEqual(result["range"]["start_at"], "2026-12-27T20:00:00+08:00")
+        self.assertEqual(result["range"]["end_exclusive"], "2026-12-27T20:05:00+08:00")
+        self.assertEqual(result["range"]["duration_seconds"], 300)
+        self.assertEqual(result["range"]["bucket_seconds"], 30)
+        self.assertEqual(result["range"]["bucket_count"], 10)
+        self.assertEqual(result["range"]["auto_refresh_seconds"], 30)
+
+        totals = result["totals"]
+        self.assertEqual(totals["request_count"], 5)
+        self.assertEqual(totals["success_count"], 3)
+        self.assertEqual(totals["failure_count"], 2)
+        self.assertEqual(totals["input_tokens"], 1410)
+        self.assertEqual(totals["output_tokens"], 176)
+        self.assertEqual(totals["cache_read_tokens"], 805)
+        self.assertEqual(totals["total_tokens"], 1586)
+        self.assertAlmostEqual(totals["cache_hit_rate"], 0.570922)
+        self.assertAlmostEqual(totals["cost_usd"], 0.02)
+        self.assertAlmostEqual(totals["cost_cny"], 0.144)
+        self.assertEqual(result["freshness"]["latest_request_at"], "2026-12-27T20:04:59+08:00")
+
+        models = {model["model"]: model for model in result["by_model"]}
+        self.assertEqual(set(models), {"alpha", "beta", "gamma"})
+        self.assertNotIn("excluded-end", models)
+        self.assertNotIn("excluded-hour-before", models)
+        self.assertEqual(models["alpha"]["request_count"], 3)
+        self.assertEqual(models["alpha"]["input_tokens"], 1220)
+        self.assertEqual(models["alpha"]["cache_read_tokens"], 750)
+        self.assertAlmostEqual(models["alpha"]["cache_hit_rate"], 0.614754)
+        self.assertEqual(models["beta"]["cache_hit_rate"], 0.285714)
+        self.assertEqual(
+            {app["app_type"] for app in result["by_app_type"]},
+            {"codex", "claude", "dsh"},
+        )
+
+        buckets = result["trend"]["buckets"]
+        self.assertEqual(len(buckets), 10)
+        self.assertEqual(result["trend"]["bucket_seconds"], 30)
+        self.assertEqual(buckets[0]["label"], "20:00:00")
+        self.assertEqual(buckets[-1]["label"], "20:04:30")
+        self.assertEqual(
+            [bucket["request_count"] for bucket in buckets],
+            [2, 1, 0, 0, 0, 1, 0, 0, 0, 1],
+        )
+        self.assertTrue(
+            all(bucket["cache_hit_rate"] is None for bucket in (buckets[2], buckets[3]))
+        )
+
+    def test_one_hour_window_boundaries_and_zero_filled_buckets(self) -> None:
+        result = aggregate_rolling_usage(
+            self.db_path,
+            "1h",
+            Decimal("7.2"),
+            now=self.now,
+        )
+
+        self.assertEqual(result["range"]["window"], "1h")
+        self.assertEqual(result["range"]["start_at"], "2026-12-27T19:05:00+08:00")
+        self.assertEqual(result["range"]["end_exclusive"], "2026-12-27T20:05:00+08:00")
+        self.assertEqual(result["range"]["bucket_seconds"], 300)
+        self.assertEqual(result["range"]["bucket_count"], 12)
+        self.assertEqual(result["range"]["auto_refresh_seconds"], 60)
+
+        totals = result["totals"]
+        self.assertEqual(totals["request_count"], 7)
+        self.assertEqual(totals["success_count"], 4)
+        self.assertEqual(totals["input_tokens"], 16809)
+        self.assertEqual(totals["cache_read_tokens"], 5905)
+        self.assertAlmostEqual(totals["cache_hit_rate"], 0.3513)
+        self.assertAlmostEqual(totals["cost_usd"], 0.525)
+        models = {model["model"]: model for model in result["by_model"]}
+        self.assertIn("delta", models)
+        self.assertIn("included-in-hour", models)
+        self.assertNotIn("excluded-end", models)
+        self.assertNotIn("excluded-hour-before", models)
+
+        buckets = result["trend"]["buckets"]
+        self.assertEqual(len(buckets), 12)
+        self.assertEqual(buckets[0]["request_count"], 1)
+        self.assertEqual(buckets[10]["request_count"], 1)
+        self.assertEqual(buckets[11]["request_count"], 5)
+        self.assertEqual(
+            sum(1 for bucket in buckets if bucket["request_count"] == 0),
+            9,
+        )
+
+
 class HttpApiTests(unittest.TestCase):
     def setUp(self) -> None:
         self.temp_directory = tempfile.TemporaryDirectory()
@@ -469,6 +686,28 @@ class HttpApiTests(unittest.TestCase):
         self.assertEqual(caught.exception.code, 400)
         payload = json.loads(caught.exception.read().decode("utf-8"))
         self.assertEqual(payload["error"]["code"], "reversed_range")
+
+    def test_rolling_window_endpoint_and_validation(self) -> None:
+        status, usage = self.get_json("/api/usage?window=5m&rate=7.2")
+        self.assertEqual(status, 200)
+        self.assertEqual(usage["mode"], "rolling")
+        self.assertEqual(usage["range"]["bucket_count"], 10)
+        self.assertEqual(usage["trend"]["bucket_count"], 10)
+        self.assertEqual(len(usage["trend"]["buckets"]), 10)
+
+        for path, expected_code in [
+            ("/api/usage?window=15m&rate=7.2", "invalid_window"),
+            (
+                "/api/usage?window=5m&start=2026-12-27&end=2026-12-27&rate=7.2",
+                "conflicting_parameters",
+            ),
+        ]:
+            with self.subTest(path=path):
+                with self.assertRaises(urllib.error.HTTPError) as caught:
+                    urllib.request.urlopen(f"{self.base_url}{path}", timeout=3)
+                self.assertEqual(caught.exception.code, 400)
+                payload = json.loads(caught.exception.read().decode("utf-8"))
+                self.assertEqual(payload["error"]["code"], expected_code)
 
     def test_write_methods_are_rejected(self) -> None:
         request = urllib.request.Request(

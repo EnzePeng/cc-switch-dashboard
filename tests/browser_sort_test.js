@@ -97,15 +97,16 @@ async function waitForDashboard(page) {
   });
 }
 
-async function loadThirtyDays(page) {
+async function loadPeriod(page, period, heading) {
   const responsePromise = page.waitForResponse(
     (response) => response.url().includes("/api/usage?") && response.status() === 200,
     { timeout: 10000 },
   );
-  await page.locator('[data-period="30d"]').click();
+  await page.locator(`[data-period="${period}"]`).click();
   const response = await responsePromise;
   await page.waitForFunction(
-    () => document.querySelector("#range-heading")?.textContent === "最近 30 天",
+    (expectedHeading) => document.querySelector("#range-heading")?.textContent === expectedHeading,
+    heading,
   );
   return response.json();
 }
@@ -130,6 +131,9 @@ async function assertRows(page, usage, metric, label) {
     : usage.by_model;
   const rows = await readRows(page);
   assert(rows.length === expected.length, `${label} model count mismatch`);
+  if (expected.length === 0) {
+    return;
+  }
   assert(
     JSON.stringify(rows.map((row) => row.model)) === JSON.stringify(expected.map((model) => model.model)),
     `${label} model order mismatch`,
@@ -191,8 +195,46 @@ async function assertSortTouchTargets(page, label) {
   }
 }
 
+async function assertPeriodControls(page, label, options = {}) {
+  const minimumWidth = options.minimumWidth ?? 43.5;
+  const controls = await page.locator(".period-button").evaluateAll((buttons) =>
+    buttons
+      .filter((button) => button.offsetParent !== null)
+      .map((button) => {
+        const rect = button.getBoundingClientRect();
+        return {
+          text: button.textContent.trim(),
+          width: rect.width,
+          height: rect.height,
+          clientWidth: button.clientWidth,
+          scrollWidth: button.scrollWidth,
+        };
+      }),
+  );
+  assert(controls.length === 7, `${label} should expose all seven period controls`);
+  for (const control of controls) {
+    assert(control.height >= 43.5, `${label} period ${control.text} height is ${control.height}`);
+    assert(
+      control.width >= minimumWidth,
+      `${label} period ${control.text} width is ${control.width}`,
+    );
+    assert(
+      control.scrollWidth <= control.clientWidth + 1,
+      `${label} period ${control.text} text is clipped`,
+    );
+  }
+  const periodWidth = await page.locator("#period-buttons").evaluate((element) => ({
+    clientWidth: element.clientWidth,
+    scrollWidth: element.scrollWidth,
+  }));
+  assert(
+    periodWidth.scrollWidth <= periodWidth.clientWidth + 1,
+    `${label} period control requires horizontal scrolling`,
+  );
+}
+
 async function exerciseSorting(page, label) {
-  const usage = await loadThirtyDays(page);
+  const usage = await loadPeriod(page, "30d", "最近 30 天");
   assert(
     (await page.locator('[data-model-sort="cost"]').getAttribute("aria-pressed")) === "true",
     `${label} amount sort is not the default`,
@@ -231,6 +273,107 @@ async function exerciseSorting(page, label) {
   return usage;
 }
 
+function assertRollingMetadata(usage, windowKey) {
+  const expectedBuckets = windowKey === "5m" ? 10 : 12;
+  const expectedBucketSeconds = windowKey === "5m" ? 30 : 300;
+  const expectedRefreshSeconds = windowKey === "5m" ? 30 : 60;
+  assert(usage.mode === "rolling", `${windowKey} API mode is not rolling`);
+  assert(usage.range.window === windowKey, `${windowKey} range window mismatch`);
+  assert(usage.range.bucket_count === expectedBuckets, `${windowKey} bucket metadata mismatch`);
+  assert(usage.range.bucket_seconds === expectedBucketSeconds, `${windowKey} bucket size mismatch`);
+  assert(
+    usage.range.auto_refresh_seconds === expectedRefreshSeconds,
+    `${windowKey} auto refresh metadata mismatch`,
+  );
+  assert(usage.trend.buckets.length === expectedBuckets, `${windowKey} trend bucket count mismatch`);
+  assert(
+    usage.trend.buckets.every((bucket) => "cache_hit_rate" in bucket),
+    `${windowKey} buckets are missing cache hit rate`,
+  );
+}
+
+async function assertRollingUi(page, usage, windowKey, label) {
+  const includeSeconds = windowKey === "5m";
+  const expectedHeading = windowKey === "5m" ? "最近 5 分钟" : "最近 1 小时";
+  const expectedRefresh = windowKey === "5m" ? "每 30 秒自动刷新" : "每 60 秒自动刷新";
+  const rangeText = (await page.locator("#range-dates").textContent()).trim();
+  const freshness = (await page.locator("#freshness-text").textContent()).trim();
+  const boundary = (await page.locator("#boundary-text").textContent()).trim();
+  assert(
+    (await page.locator(`[data-period="${windowKey}"]`).getAttribute("aria-pressed")) === "true",
+    `${label} ${windowKey} period is not active`,
+  );
+  assert(
+    await page.locator(".period-button[aria-pressed=true]").count() === 1,
+    `${label} ${windowKey} has multiple active period controls`,
+  );
+  assert(
+    (await page.locator("#range-heading").textContent()).trim() === expectedHeading,
+    `${label} ${windowKey} heading mismatch`,
+  );
+  assert(
+    (await page.locator("#trend-heading").textContent()).trim() === "分钟级趋势",
+    `${label} ${windowKey} trend heading mismatch`,
+  );
+  assert(
+    (await page.locator("#daily-list .daily-row").count()) === usage.trend.bucket_count,
+    `${label} ${windowKey} trend rows mismatch`,
+  );
+  assert(freshness.includes(expectedRefresh), `${label} ${windowKey} auto refresh label missing`);
+  assert(boundary.includes("开始包含，结束不含"), `${label} ${windowKey} boundary semantics missing`);
+  if (includeSeconds) {
+    assert(/\d{2}:\d{2}:\d{2}/.test(rangeText), `${label} 5m range is missing seconds`);
+    assert(/\d{2}:\d{2}:\d{2}/.test(freshness), `${label} 5m freshness is missing seconds`);
+  } else {
+    assert(!/\d{2}:\d{2}:\d{2}/.test(rangeText), `${label} 1h range should not show seconds`);
+    assert(!/\d{2}:\d{2}:\d{2}/.test(freshness), `${label} 1h freshness should not show seconds`);
+  }
+}
+
+async function exerciseLiveSorting(page, usage, label) {
+  await page.locator('[data-model-sort="cost"]').click();
+  assert(
+    (await page.locator('[data-model-sort="cost"]').getAttribute("aria-pressed")) === "true",
+    `${label} live amount sort is not active`,
+  );
+  await assertRows(page, usage, "cost", `${label} live amount`);
+  await page.locator('[data-model-sort="tokens"]').click();
+  assert(
+    (await page.locator('[data-model-sort="tokens"]').getAttribute("aria-pressed")) === "true",
+    `${label} live token sort is not active`,
+  );
+  await assertRows(page, usage, "tokens", `${label} live token`);
+}
+
+function waitForWindowUsage(page) {
+  return page.waitForResponse(
+    (response) => response.url().includes("/api/usage?") &&
+      response.url().includes("window=") &&
+      response.status() === 200,
+    { timeout: 10000 },
+  );
+}
+
+async function waitForUsageIdle(page) {
+  await page.waitForFunction(
+    () => document.querySelector("#refresh-button")?.getAttribute("aria-busy") === "false",
+  );
+}
+
+async function setDocumentVisibility(page, hidden) {
+  await page.evaluate((isHidden) => {
+    Object.defineProperty(document, "hidden", {
+      configurable: true,
+      get: () => isHidden,
+    });
+    Object.defineProperty(document, "visibilityState", {
+      configurable: true,
+      get: () => (isHidden ? "hidden" : "visible"),
+    });
+    document.dispatchEvent(new Event("visibilitychange"));
+  }, hidden);
+}
+
 (async () => {
   fs.mkdirSync(OUTPUT_DIR, { recursive: true });
   const browser = await chromium.launch({
@@ -253,14 +396,36 @@ async function exerciseSorting(page, label) {
     problems.push(...watchPage(mobilePage, "mobile"));
     await mobilePage.goto(BASE_URL, { waitUntil: "domcontentloaded" });
     await waitForDashboard(mobilePage);
+    assert(
+      (await mobilePage.locator('[data-period="today"]').getAttribute("aria-pressed")) === "true",
+      "Today is not the default period",
+    );
+    assert(
+      (await mobilePage.locator("#range-heading").textContent()).trim() === "今天",
+      "Default range heading is not Today",
+    );
+    await assertPeriodControls(mobilePage, "mobile 390");
     await exerciseSorting(mobilePage, "mobile");
     await assertNoHorizontalOverflow(mobilePage, "mobile 390");
     await assertSortTouchTargets(mobilePage, "mobile 390");
+
+    const fiveMinuteUsage = await loadPeriod(mobilePage, "5m", "最近 5 分钟");
+    assertRollingMetadata(fiveMinuteUsage, "5m");
+    await assertRollingUi(mobilePage, fiveMinuteUsage, "5m", "mobile");
+    await exerciseLiveSorting(mobilePage, fiveMinuteUsage, "mobile 5m");
+    await assertNoHorizontalOverflow(mobilePage, "mobile 5m");
     await mobilePage.locator("h1").scrollIntoViewIfNeeded();
+    await mobilePage.mouse.move(1, 1);
     await mobilePage.screenshot({
-      path: path.join(OUTPUT_DIR, "model-sort-mobile.png"),
+      path: path.join(OUTPUT_DIR, "rolling-5m-mobile.png"),
       fullPage: true,
     });
+
+    const oneHourUsage = await loadPeriod(mobilePage, "1h", "最近 1 小时");
+    assertRollingMetadata(oneHourUsage, "1h");
+    await assertRollingUi(mobilePage, oneHourUsage, "1h", "mobile");
+    await exerciseLiveSorting(mobilePage, oneHourUsage, "mobile 1h");
+    await assertNoHorizontalOverflow(mobilePage, "mobile 1h");
     await mobileContext.close();
 
     const desktopContext = await browser.newContext({
@@ -274,11 +439,17 @@ async function exerciseSorting(page, label) {
     await desktopPage.goto(BASE_URL, { waitUntil: "domcontentloaded" });
     await waitForDashboard(desktopPage);
     await exerciseSorting(desktopPage, "desktop");
+    const desktopOneHourUsage = await loadPeriod(desktopPage, "1h", "最近 1 小时");
+    assertRollingMetadata(desktopOneHourUsage, "1h");
+    await assertRollingUi(desktopPage, desktopOneHourUsage, "1h", "desktop");
+    await exerciseLiveSorting(desktopPage, desktopOneHourUsage, "desktop 1h");
     await assertNoHorizontalOverflow(desktopPage, "desktop 1440");
     await assertSortTouchTargets(desktopPage, "desktop 1440");
+    await assertPeriodControls(desktopPage, "desktop 1440");
     await desktopPage.locator("h1").scrollIntoViewIfNeeded();
+    await desktopPage.mouse.move(1, 1);
     await desktopPage.screenshot({
-      path: path.join(OUTPUT_DIR, "model-sort-desktop.png"),
+      path: path.join(OUTPUT_DIR, "rolling-1h-desktop.png"),
       fullPage: true,
     });
 
@@ -291,14 +462,96 @@ async function exerciseSorting(page, label) {
       await desktopPage.setViewportSize(viewport);
       await desktopPage.waitForTimeout(160);
       await assertNoHorizontalOverflow(desktopPage, `${viewport.width}px viewport`);
+      await assertPeriodControls(desktopPage, `${viewport.width}px viewport`, {
+        minimumWidth: viewport.width < 360 ? 0 : 43.5,
+      });
     }
     await desktopContext.close();
 
+    const timerContext = await browser.newContext({
+      viewport: { width: 390, height: 844 },
+      deviceScaleFactor: 1,
+      isMobile: true,
+      hasTouch: true,
+      locale: "zh-CN",
+      timezoneId: "Asia/Shanghai",
+    });
+    const timerPage = await timerContext.newPage();
+    await timerPage.clock.install();
+    problems.push(...watchPage(timerPage, "timer"));
+    await timerPage.goto(BASE_URL, { waitUntil: "domcontentloaded" });
+    await waitForDashboard(timerPage);
+
+    let windowRequests = 0;
+    timerPage.on("request", (request) => {
+      if (request.url().includes("window=")) {
+        windowRequests += 1;
+      }
+    });
+
+    const fiveMinuteResponse = waitForWindowUsage(timerPage);
+    await timerPage.locator('[data-period="5m"]').click();
+    await fiveMinuteResponse;
+    await waitForUsageIdle(timerPage);
+    assert(windowRequests === 1, "5m initial request count mismatch");
+
+    await timerPage.clock.fastForward(29000);
+    assert(windowRequests === 1, "5m auto-refresh fired early");
+    const fiveMinuteAutoResponse = waitForWindowUsage(timerPage);
+    await timerPage.clock.fastForward(1000);
+    await fiveMinuteAutoResponse;
+    await waitForUsageIdle(timerPage);
+    assert(windowRequests === 2, "5m auto-refresh did not fire at 30 seconds");
+
+    const oneHourResponse = waitForWindowUsage(timerPage);
+    await timerPage.locator('[data-period="1h"]').click();
+    await oneHourResponse;
+    await waitForUsageIdle(timerPage);
+    const afterSwitchCount = windowRequests;
+    await timerPage.clock.fastForward(59000);
+    assert(windowRequests === afterSwitchCount, "1h timer was not reset when switching periods");
+    const oneHourAutoResponse = waitForWindowUsage(timerPage);
+    await timerPage.clock.fastForward(1000);
+    await oneHourAutoResponse;
+    await waitForUsageIdle(timerPage);
+    assert(
+      windowRequests === afterSwitchCount + 1,
+      "1h auto-refresh did not fire at 60 seconds",
+    );
+
+    const beforeHideCount = windowRequests;
+    await setDocumentVisibility(timerPage, true);
+    await timerPage.clock.fastForward(120000);
+    assert(windowRequests === beforeHideCount, "auto-refresh continued while hidden");
+    const visibleResponse = waitForWindowUsage(timerPage);
+    await setDocumentVisibility(timerPage, false);
+    await visibleResponse;
+    await waitForUsageIdle(timerPage);
+    assert(windowRequests === beforeHideCount + 1, "visible tab did not refresh immediately");
+
+    const manualResponse = waitForWindowUsage(timerPage);
+    await timerPage.locator("#refresh-button").click();
+    await manualResponse;
+    await waitForUsageIdle(timerPage);
+    const afterManualCount = windowRequests;
+
+    const todayResponse = timerPage.waitForResponse(
+      (response) => response.url().includes("/api/usage?") &&
+        response.url().includes("start=") &&
+        response.status() === 200,
+    );
+    await timerPage.locator('[data-period="today"]').click();
+    await todayResponse;
+    await waitForUsageIdle(timerPage);
+    await timerPage.clock.fastForward(180000);
+    assert(windowRequests === afterManualCount, "calendar period did not cancel live refresh");
+    await timerContext.close();
+
     assert(problems.length === 0, problems.join("\n"));
-    console.log("PASS: aggregated cache hit rate and cache-read display");
-    console.log("PASS: amount default sort, token sort, ranking, share, and progress");
-    console.log("PASS: mobile and desktop layouts, touch targets, console, and network");
-    console.log("PASS: screenshots verification/model-sort-mobile.png and verification/model-sort-desktop.png");
+    console.log("PASS: 5-minute and 1-hour rolling API metadata and trend buckets");
+    console.log("PASS: live-window sorting, cache rates, cache reads, and responsive layout");
+    console.log("PASS: 30-second and 60-second timers, reset, hidden pause, and visible refresh");
+    console.log("PASS: screenshots verification/rolling-5m-mobile.png and verification/rolling-1h-desktop.png");
   } finally {
     await browser.close();
   }

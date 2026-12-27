@@ -9,6 +9,7 @@
 ## 功能
 
 - 今天、最近 7 天、最近 30 天、本月和自定义日期范围。
+- 最近 5 分钟和最近 1 小时滚动窗口，使用分钟级趋势并自动刷新。
 - 突出显示估算 CNY 费用，同时保留数据库中的 USD 原始估算。
 - 请求数、成功率、输入/输出/缓存读取/总 Token 指标。
 - 模型明细展示缓存命中率与缓存读取量，并可在“按金额”和“按总 Token”之间排序。
@@ -76,6 +77,9 @@ python server.py
 - `created_at` 按 Unix 秒解释。每一天的边界固定使用 Asia/Shanghai（UTC+8），不依赖服务器
   或手机操作系统的本地时区。
 - API 的 `end` 日期为包含式。内部查询边界是所选结束日期的次日 `00:00:00`（不含）。
+- 滚动窗口在单次请求开始时捕获一个 UTC 时间点，并按半开区间 `[start, end)` 查询：
+  开始时间包含，结束时间不包含。5 分钟窗口使用十个 30 秒桶，1 小时窗口使用十二个
+  5 分钟桶；桶从捕获的滚动起点连续切分，缺失桶补零。
 - 成功请求定义为 HTTP `2xx`。成功率在无请求时为 `null`。
 - `input_token_semantics = 1` 的记录中，`input_tokens` 已包含缓存 Token；其他语义下，
   输入总量按 `input_tokens + cache_read_tokens + cache_creation_tokens` 计算。响应中的
@@ -105,7 +109,7 @@ python server.py
 
 返回可用日期范围、最新请求时间、数据库修改时间、总请求数和默认汇率。
 
-### `GET /api/usage?start=YYYY-MM-DD&end=YYYY-MM-DD&rate=7.2`
+### 日历范围：`GET /api/usage?start=YYYY-MM-DD&end=YYYY-MM-DD&rate=7.2`
 
 示例：
 
@@ -124,6 +128,24 @@ Invoke-RestMethod `
 - `by_app_type`: 客户端汇总。
 - `daily`: 补齐范围内零数据日期的每日序列。
 - `freshness`: 当前范围内的最新请求时间与数据库修改时间。
+
+### 滚动窗口：`GET /api/usage?window=5m&rate=7.2`
+
+`window` 严格支持 `5m` 和 `1h`，不能与 `start` 或 `end` 同时使用。无效窗口返回
+`400 invalid_window`，参数冲突返回 `400 conflicting_parameters`。
+
+```powershell
+Invoke-RestMethod "http://127.0.0.1:8787/api/usage?window=5m&rate=7.2"
+```
+
+滚动响应使用 `mode: "rolling"`，并提供：
+
+- `range.start_at` 与 `range.end_exclusive`: 单次捕获的滚动边界。
+- `range.bucket_seconds`、`bucket_count`、`auto_refresh_seconds`: 桶与刷新元数据。
+- `trend.buckets`: 零填充后的 30 秒或 5 分钟序列。
+
+前端在 5 分钟窗口每 30 秒刷新，在 1 小时窗口每 60 秒刷新。标签页隐藏时暂停计时并中止进行中的
+实时请求，重新可见时立即刷新并恢复计时；手动刷新仍会重置计时。
 
 错误使用统一结构，并返回有用的 4xx 状态：
 
@@ -145,7 +167,8 @@ python -m unittest discover -s tests -v
 ```
 
 测试覆盖日期/汇率验证、上海时区边界、包含式结束日期、日期补齐、Token 语义、模型/客户端/
-每日聚合、聚合缓存命中率、HTTP 错误、API 健康检查和 SQLite 写入拒绝。
+每日聚合、聚合缓存命中率、5 分钟/1 小时滚动边界、滚动桶零填充、窗口参数验证、HTTP 错误、
+API 健康检查和 SQLite 写入拒绝。
 
 金额/Token 排序使用 Playwright 浏览器测试（Node.js 18 或更高版本）。开发依赖仅用于测试，
 不影响服务运行时：
@@ -156,8 +179,9 @@ python server.py
 npm run test:browser -- http://127.0.0.1:8787
 ```
 
-浏览器测试会验证默认金额排序、总 Token 排序、排名/占比/进度条切换、缓存指标展示、手机与桌面
-布局、控制台和网络错误，并生成下方截图。
+浏览器测试会验证两种滚动窗口、默认金额排序、总 Token 排序、排名/占比/进度条切换、缓存指标
+展示、30/60 秒自动刷新、周期切换计时重置、隐藏页暂停/恢复、手机与桌面布局、控制台和网络
+错误，并生成下方截图。
 
 ## 验证截图
 
@@ -166,6 +190,8 @@ npm run test:browser -- http://127.0.0.1:8787
 - 桌面 1440 宽度完整页面：`verification/desktop.png`
 - 手机模型排序与缓存指标：`verification/model-sort-mobile.png`
 - 桌面模型排序与缓存指标：`verification/model-sort-desktop.png`
+- 手机最近 5 分钟滚动窗口：`verification/rolling-5m-mobile.png`
+- 桌面最近 1 小时滚动窗口：`verification/rolling-1h-desktop.png`
 
 ## 项目结构
 

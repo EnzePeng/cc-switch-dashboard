@@ -7,6 +7,10 @@
   const MIN_RATE = 0.0001;
   const MAX_RATE = 1000;
   const DATE_PATTERN = /^\d{4}-\d{2}-\d{2}$/;
+  const ROLLING_PERIODS = {
+    "5m": { autoRefreshSeconds: 30, durationSeconds: 300 },
+    "1h": { autoRefreshSeconds: 60, durationSeconds: 3600 },
+  };
   const integerFormatter = new Intl.NumberFormat("zh-CN", { maximumFractionDigits: 0 });
 
   const dom = {
@@ -59,6 +63,9 @@
     modelList: document.getElementById("model-list"),
     modelTemplate: document.getElementById("model-row-template"),
     modelsEmpty: document.getElementById("models-empty"),
+    trendKicker: document.getElementById("trend-kicker"),
+    trendHeading: document.getElementById("trend-heading"),
+    trendDetailsSummary: document.getElementById("trend-details-summary"),
     chartWrap: document.getElementById("chart-wrap"),
     trendChart: document.getElementById("trend-chart"),
     dailyList: document.getElementById("daily-list"),
@@ -78,6 +85,7 @@
     modelSortMetric: "cost",
     requestSequence: 0,
     controller: null,
+    liveRefreshTimer: null,
     toastTimer: null,
   };
 
@@ -180,6 +188,71 @@
     }).format(parsed);
   }
 
+  function getShanghaiDateTimeParts(isoString, includeSeconds) {
+    if (!isoString) {
+      return null;
+    }
+    const parsed = new Date(isoString);
+    if (Number.isNaN(parsed.getTime())) {
+      return null;
+    }
+    const formatter = new Intl.DateTimeFormat("en-US", {
+      timeZone: TIMEZONE,
+      year: "numeric",
+      month: "2-digit",
+      day: "2-digit",
+      hour: "2-digit",
+      minute: "2-digit",
+      ...(includeSeconds ? { second: "2-digit" } : {}),
+      hourCycle: "h23",
+    });
+    const values = {};
+    for (const part of formatter.formatToParts(parsed)) {
+      if (part.type !== "literal") {
+        values[part.type] = part.value;
+      }
+    }
+    return values;
+  }
+
+  function formatRollingDateTime(isoString, includeSeconds, options = {}) {
+    const parts = getShanghaiDateTimeParts(isoString, includeSeconds);
+    if (!parts) {
+      return "暂无";
+    }
+    const clock = includeSeconds
+      ? `${parts.hour}:${parts.minute}:${parts.second}`
+      : `${parts.hour}:${parts.minute}`;
+    const month = Number(parts.month);
+    const day = Number(parts.day);
+    if (options.isoStyle) {
+      return `${parts.year}-${parts.month}-${parts.day} ${clock}`;
+    }
+    const date = options.includeYear
+      ? `${parts.year}年${month}月${day}日`
+      : `${month}月${day}日`;
+    return `${date} ${clock}`;
+  }
+
+  function formatRollingRange(range) {
+    const includeSeconds = range.window === "5m";
+    const startParts = getShanghaiDateTimeParts(range.start_at, includeSeconds);
+    const endParts = getShanghaiDateTimeParts(range.end_exclusive, includeSeconds);
+    if (!startParts || !endParts) {
+      return "滚动时间窗口";
+    }
+    const sameDate =
+      startParts.year === endParts.year &&
+      startParts.month === endParts.month &&
+      startParts.day === endParts.day;
+    const start = formatRollingDateTime(range.start_at, includeSeconds);
+    const end = formatRollingDateTime(range.end_exclusive, includeSeconds);
+    if (sameDate) {
+      return `${start} 至 ${end.slice(end.indexOf(" ") + 1)}`;
+    }
+    return `${formatRollingDateTime(range.start_at, includeSeconds, { includeYear: true })} 至 ${formatRollingDateTime(range.end_exclusive, includeSeconds, { includeYear: true })}`;
+  }
+
   function formatTimestamp(isoString) {
     if (!isoString) {
       return "未知";
@@ -225,6 +298,10 @@
     }
   }
 
+  function isRollingPeriod(period = state.period) {
+    return Object.prototype.hasOwnProperty.call(ROLLING_PERIODS, period);
+  }
+
   function presetRange(period) {
     if (period === "today") {
       return { start: state.today, end: state.today };
@@ -243,6 +320,8 @@
 
   function periodName(period) {
     return {
+      "5m": "最近 5 分钟",
+      "1h": "最近 1 小时",
       today: "今天",
       "7d": "最近 7 天",
       "30d": "最近 30 天",
@@ -257,11 +336,37 @@
     dom.connectionStatus.textContent = text;
   }
 
-  function setRefreshBusy(busy) {
+  function setRefreshBusy(busy, subtle = false) {
     dom.refreshButton.classList.toggle("is-spinning", busy);
     dom.refreshButton.setAttribute("aria-busy", busy ? "true" : "false");
     dom.content.setAttribute("aria-busy", busy ? "true" : "false");
-    dom.content.classList.toggle("is-refreshing", busy);
+    dom.content.classList.toggle("is-refreshing", busy && !subtle);
+  }
+
+  function stopLiveRefresh() {
+    if (state.liveRefreshTimer !== null) {
+      window.clearTimeout(state.liveRefreshTimer);
+      state.liveRefreshTimer = null;
+    }
+  }
+
+  function scheduleLiveRefresh() {
+    stopLiveRefresh();
+    if (!isRollingPeriod() || document.hidden || !state.usage) {
+      return;
+    }
+    const rangeSeconds = Number(state.usage.range?.auto_refresh_seconds);
+    const configuredSeconds = ROLLING_PERIODS[state.period].autoRefreshSeconds;
+    const refreshSeconds = Number.isFinite(rangeSeconds) && rangeSeconds > 0
+      ? rangeSeconds
+      : configuredSeconds;
+    state.liveRefreshTimer = window.setTimeout(async () => {
+      state.liveRefreshTimer = null;
+      if (!isRollingPeriod() || document.hidden) {
+        return;
+      }
+      await requestUsage({ auto: true });
+    }, refreshSeconds * 1000);
   }
 
   function showInitialLoading() {
@@ -370,6 +475,7 @@
   }
 
   function setPeriod(period, shouldLoad = true) {
+    stopLiveRefresh();
     state.period = period;
     for (const button of dom.periodButtons.querySelectorAll("[data-period]")) {
       const active = button.dataset.period === period;
@@ -399,11 +505,15 @@
 
   async function requestUsage(options = {}) {
     const initial = Boolean(options.initial);
-    const range = presetRange(state.period);
-    const rangeError = validateCustomDates(range.start, range.end);
-    if (rangeError && state.period === "custom") {
-      setFieldError(dom.customError, rangeError);
-      return false;
+    const rolling = isRollingPeriod();
+    let range = null;
+    if (!rolling) {
+      range = presetRange(state.period);
+      const rangeError = validateCustomDates(range.start, range.end);
+      if (rangeError && state.period === "custom") {
+        setFieldError(dom.customError, rangeError);
+        return false;
+      }
     }
 
     state.requestSequence += 1;
@@ -416,14 +526,17 @@
     if (initial) {
       showInitialLoading();
     } else {
-      setRefreshBusy(true);
+      setRefreshBusy(true, Boolean(options.auto));
     }
 
-    const params = new URLSearchParams({
-      start: range.start,
-      end: range.end,
-      rate: String(state.rate),
-    });
+    const params = new URLSearchParams();
+    if (rolling) {
+      params.set("window", state.period);
+    } else {
+      params.set("start", range.start);
+      params.set("end", range.end);
+    }
+    params.set("rate", String(state.rate));
 
     try {
       const usage = await apiJson(`/api/usage?${params.toString()}`, {
@@ -456,6 +569,7 @@
     } finally {
       if (sequence === state.requestSequence) {
         setRefreshBusy(false);
+        scheduleLiveRefresh();
       }
     }
   }
@@ -574,6 +688,7 @@
 
   function renderUsage(usage) {
     const totals = usage.totals;
+    const rolling = usage.mode === "rolling";
     const requestCount = Number(totals.request_count) || 0;
     const successCount = Number(totals.success_count) || 0;
     const failureCount = Number(totals.failure_count) || 0;
@@ -582,10 +697,16 @@
     const cacheTokens = Number(totals.cache_read_tokens) || 0;
     const totalTokens = Number(totals.total_tokens) || 0;
 
-    dom.periodLabel.textContent = `${periodName(state.period)} · 当前区间`;
+    dom.periodLabel.textContent = rolling
+      ? `${periodName(state.period)} · 当前滚动窗口`
+      : `${periodName(state.period)} · 当前区间`;
     dom.rangeHeading.textContent = periodName(state.period);
-    dom.rangeDates.textContent = formatRange(usage.range.start_date, usage.range.end_date);
-    dom.rangeState.textContent = TIMEZONE;
+    dom.rangeDates.textContent = rolling
+      ? formatRollingRange(usage.range)
+      : formatRange(usage.range.start_date, usage.range.end_date);
+    dom.rangeState.textContent = rolling
+      ? (usage.range.window === "5m" ? "5 分钟滚动" : "1 小时滚动")
+      : TIMEZONE;
     dom.totalCny.textContent = formatMoney(totals.cost_cny, "¥");
     dom.totalCny.title = `估算 ${formatMoney(totals.cost_cny, "¥")} CNY`;
     dom.totalUsd.textContent = formatMoney(totals.cost_usd, "$");
@@ -611,11 +732,21 @@
     dom.metricTotalDetail.textContent = `${integerFormatter.format(totalTokens)} · 输入 + 输出`;
 
     const latestRequestAt = usage.freshness?.latest_request_at;
-    dom.freshnessText.textContent = latestRequestAt
-      ? `数据更新至 ${formatDateTime(latestRequestAt)}`
-      : "该区间暂无数据";
-    dom.boundaryText.textContent =
-      `时间边界：${usage.range.start_date} 00:00:00 至 ${usage.range.end_date} 23:59:59（${TIMEZONE}）`;
+    if (rolling) {
+      const includeSeconds = usage.range.window === "5m";
+      const refreshSeconds = Number(usage.range.auto_refresh_seconds) || 0;
+      dom.freshnessText.textContent = latestRequestAt
+        ? `数据更新至 ${formatRollingDateTime(latestRequestAt, includeSeconds)} · 每 ${refreshSeconds} 秒自动刷新`
+        : `该区间暂无请求 · 截止 ${formatRollingDateTime(usage.range.end_exclusive, includeSeconds)} · 每 ${refreshSeconds} 秒自动刷新`;
+      dom.boundaryText.textContent =
+        `时间边界（开始包含，结束不含）：${formatRollingDateTime(usage.range.start_at, includeSeconds, { isoStyle: true })} 至 ${formatRollingDateTime(usage.range.end_exclusive, includeSeconds, { isoStyle: true })}（${TIMEZONE}）`;
+    } else {
+      dom.freshnessText.textContent = latestRequestAt
+        ? `数据更新至 ${formatDateTime(latestRequestAt)}`
+        : "该区间暂无数据";
+      dom.boundaryText.textContent =
+        `时间边界：${usage.range.start_date} 00:00:00 至 ${usage.range.end_date} 23:59:59（${TIMEZONE}）`;
+    }
 
     dom.rateInput.value = String(usage.conversion?.usd_to_cny ?? state.rate);
     dom.generatedAt.textContent = `页面生成 ${formatTimestamp(usage.generated_at)}`;
@@ -624,8 +755,7 @@
 
     renderSources(usage.by_app_type || []);
     renderModels(usage.by_model || [], totalTokens);
-    renderChart(usage.daily || []);
-    renderDailyList(usage.daily || []);
+    renderTrend(usage);
   }
 
   function renderSources(sources) {
@@ -738,6 +868,28 @@
     dom.modelList.append(fragment);
   }
 
+  function trendSeries(usage) {
+    if (usage.mode === "rolling") {
+      return (usage.trend?.buckets || []).map((bucket) => ({
+        ...bucket,
+        date: bucket.label,
+      }));
+    }
+    return usage.daily || [];
+  }
+
+  function renderTrend(usage) {
+    const rolling = usage.mode === "rolling";
+    const series = trendSeries(usage);
+    dom.trendKicker.textContent = rolling
+      ? `${usage.trend?.granularity || "分钟"}分桶`
+      : "时间序列";
+    dom.trendHeading.textContent = rolling ? "分钟级趋势" : "每日趋势";
+    dom.trendDetailsSummary.textContent = rolling ? "查看分桶数据" : "查看每日数据";
+    renderChart(series, rolling);
+    renderDailyList(series);
+  }
+
   function renderDailyList(daily) {
     dom.dailyList.replaceChildren();
     if (!daily.length) {
@@ -815,7 +967,7 @@
     return node;
   }
 
-  function renderChart(daily) {
+  function renderChart(daily, rolling = false) {
     const width = Math.max(300, Math.floor(dom.chartWrap.clientWidth - 10));
     const height = width < 480 ? 258 : 280;
     const margin = { left: 52, right: 10 };
@@ -831,14 +983,18 @@
     const title = svgNode(
       "title",
       { id: "trend-chart-title" },
-      "每日费用与 Token 趋势",
+      rolling ? "滚动窗口费用与 Token 趋势" : "每日费用与 Token 趋势",
     );
     const description = svgNode(
       "desc",
       { id: "trend-chart-desc" },
       daily.length
-        ? "费用显示在上方柱状图，Token 显示在下方折线图。所有数值与日期均直接标注，无需悬停。"
-        : "所选时段没有每日数据。",
+        ? rolling
+          ? "费用显示在上方柱状图，Token 显示在下方折线图。所有数值与时间标签均直接标注，无需悬停。"
+          : "费用显示在上方柱状图，Token 显示在下方折线图。所有数值与日期均直接标注，无需悬停。"
+        : rolling
+          ? "所选滚动窗口没有趋势数据。"
+          : "所选时段没有每日数据。",
     );
     dom.trendChart.append(title, description);
 
@@ -983,7 +1139,12 @@
     for (let index = 0; index < daily.length; index += step) {
       labelIndexes.add(index);
     }
-    labelIndexes.add(daily.length - 1);
+    const lastIndex = daily.length - 1;
+    const previousLast = Math.max(...labelIndexes);
+    if (lastIndex - previousLast < Math.max(2, step)) {
+      labelIndexes.delete(previousLast);
+    }
+    labelIndexes.add(lastIndex);
     for (const index of labelIndexes) {
       dom.trendChart.append(
         svgNode("text", {
@@ -1002,9 +1163,25 @@
     window.clearTimeout(resizeTimer);
     resizeTimer = window.setTimeout(() => {
       if (state.usage) {
-        renderChart(state.usage.daily || []);
+        renderChart(
+          trendSeries(state.usage),
+          state.usage.mode === "rolling",
+        );
       }
     }, 120);
+  }
+
+  function handleVisibilityChange() {
+    if (document.hidden) {
+      stopLiveRefresh();
+      if (isRollingPeriod() && state.controller) {
+        state.controller.abort();
+      }
+      return;
+    }
+    if (isRollingPeriod()) {
+      requestUsage({ auto: true });
+    }
   }
 
   function bindEvents() {
@@ -1088,6 +1265,8 @@
     });
 
     window.addEventListener("resize", handleResize, { passive: true });
+    document.addEventListener("visibilitychange", handleVisibilityChange);
+    window.addEventListener("pagehide", stopLiveRefresh, { once: true });
   }
 
   function start() {
