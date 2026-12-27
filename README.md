@@ -4,6 +4,10 @@
 `~/.cc-switch/cc-switch.db`，按 Asia/Shanghai 日期展示 Token 用量、请求状态和
 估算费用，不要求复制数据库。
 
+同一工作树还提供一个独立的 Windows 桌面浮动组件。它始终读取上海时区的“今天”，
+通过本机看板 API 获取已经归一化的 Token、缓存命中率和 CNY 估算费用，不会直接访问或
+修改 SQLite 数据库。
+
 前后端均为本地资源，无 CDN、无前端构建步骤。Windows 上只需要 Python 3.9 或更高版本。
 
 ## 功能
@@ -17,6 +21,7 @@
 - 可在浏览器中修改并持久化的 USD 到 CNY 汇率。
 - 移动端优先布局，无横向滚动；SVG 图表无需悬停，并适配减少动画设置。
 - 加载、空数据、参数错误和数据库连接错误状态。
+- 独立的 Windows WPF 浮动组件，置顶、可拖动、四边停靠、自动隐藏和托盘菜单。
 
 ## 持久运行（推荐）
 
@@ -113,6 +118,110 @@ Get-ScheduledTask -TaskName CCSwitchUsageDashboard |
 - `runner_failure`: 包装器无法找到 Python、端口冲突或启动进程失败。
 - 运行时仍标记 `running`、没有退出事件、任务已停止:
   状态脚本报告 `terminated-externally-or-task-stopped`，表示进程很可能被外部结束或任务被停止。
+
+## Windows 浮动组件
+
+浮动组件使用 Windows 自带的 Windows PowerShell 5.1 和 WPF，无需安装 .NET SDK、
+Electron 或其他第三方运行时。发布后的入口位于
+`%LOCALAPPDATA%\CCSwitchUsageWidget\app`，并通过独立的按需计划任务
+`CCSwitchUsageWidget` 启动。它不会修改或停止已有的 `CCSwitchUsageDashboard`
+Web 服务任务。
+
+组件表面固定为两行：
+
+- 第一行：今天总 Token 与缓存命中率，例如 `Token 1.23 亿 · 缓存 96.1%`。
+- 第二行：按看板当前默认汇率语义得到的估算费用，例如 `≈ ¥23.48`。
+
+统计日期始终是 Asia/Shanghai 的今天，不继承浏览器当前选择的周期。组件每 30 秒自动
+读取 `http://127.0.0.1:8787/api/usage?start=今天&end=今天`，使用响应中的
+`totals.total_tokens`、`totals.cache_hit_rate` 和 `totals.cost_cny`。CNY 金额是估算值，
+不是供应商账单。
+
+### 发布、安装与启动
+
+在仓库根目录执行：
+
+```powershell
+.\build-widget.bat
+.\widget-task.bat install
+.\widget-task.bat start
+```
+
+对应的直接 PowerShell 发布命令是：
+
+```powershell
+powershell.exe -NoProfile -ExecutionPolicy Bypass `
+  -File .\widget\manage-widget.ps1 -Action publish
+```
+
+`install` 只注册或更新当前用户的任务，不启动组件；`start` 才启动。重复执行 `start`
+不会创建第二个组件：计划任务使用 `MultipleInstances IgnoreNew`，脚本自身还持有
+当前用户级命名互斥量。无需管理员权限。
+
+正常启动后，完整看板仍为 `http://127.0.0.1:8787`，浮动组件的入口为发布目录中的
+`widget.ps1`。若看板 API 暂时不可用，组件会隐藏启动现有的
+`manage-dashboard.ps1 -Action start`；如果仍无法连接，会在同样的两行空间内显示离线状态，
+下一次自动或手动刷新会继续尝试。
+
+### 拖动、停靠与固定
+
+- 首次启动默认显示为屏幕右侧居中的浮动窗口；拖到屏幕边缘后进入停靠与自动隐藏流程。
+- 在组件任意位置按住左键拖动；拖动不会误触发双击。
+- 拖到任意屏幕工作区的左、右、上、下边缘附近会停靠，并保留沿边缘的位置。
+- 未固定时，停靠后会在指针离开时自动隐藏，只留下约 20 像素的窗口边缘作为抓取区。
+  指针进入抓取区后完整显示。
+- 托盘勾选“固定显示”后，组件保持完整显示并继续置顶；取消勾选恢复自动隐藏。
+- 双击组件打开完整看板。
+- 托盘菜单还可“立即刷新”“重置位置”和“退出”。
+- 位置、屏幕身份、停靠边和固定状态写入
+  `%LOCALAPPDATA%\CCSwitchUsageWidget\settings.json`。显示器配置变化后，启动和恢复逻辑
+  会重新选择保存的屏幕；若该屏幕已不存在，则回退到主屏并限制在工作区内。
+
+### 自动启动、状态、停止与卸载
+
+默认安装不创建登录触发器。需要在当前用户登录时自动启动浮动组件时执行：
+
+```powershell
+.\widget-task.bat enable-autostart
+```
+
+关闭登录自动启动但保留任务：
+
+```powershell
+.\widget-task.bat disable-autostart
+```
+
+无论是否启用登录自动启动，都可以手动运行：
+
+```powershell
+.\widget-task.bat status
+.\widget-task.bat start
+.\widget-task.bat stop
+```
+
+机器可读状态：
+
+```powershell
+powershell.exe -NoProfile -ExecutionPolicy Bypass `
+  -File .\widget\manage-widget.ps1 -Action status -Json
+```
+
+正常状态为 `running-task-managed`，并报告进程父链、窗口位置、尺寸、`topmost` 和当前的
+两行数据。日志位于 `%LOCALAPPDATA%\CCSwitchUsageWidget\logs`。
+
+卸载组件任务但保留设置和发布文件：
+
+```powershell
+.\widget-task.bat uninstall
+```
+
+同时删除本地设置、发布文件和日志：
+
+```powershell
+.\widget-task.bat uninstall --remove-data
+```
+
+这些动作只操作 `CCSwitchUsageWidget`，不会停止或删除 `CCSwitchUsageDashboard`。
 
 ## 前台调试
 
@@ -264,6 +373,14 @@ python -m unittest discover -s tests -v
 每日聚合、聚合缓存命中率、5 分钟/1 小时滚动边界、滚动桶零填充、窗口参数验证、HTTP 错误、
 API 健康检查、SQLite 写入拒绝，以及持久启动脚本的 Task Scheduler 配置校验。
 
+浮动组件的格式化、JSON 解析、四边停靠几何、设置持久化、屏幕丢失恢复和两行回退状态也由
+同一 Python 测试发现流程执行：
+
+```powershell
+powershell.exe -NoProfile -ExecutionPolicy Bypass `
+  -File .\tests\widget_common_test.ps1
+```
+
 金额/Token 排序使用 Playwright 浏览器测试（Node.js 18 或更高版本）。开发依赖仅用于测试，
 不影响服务运行时：
 
@@ -286,6 +403,9 @@ npm run test:browser -- http://127.0.0.1:8787
 - 桌面模型排序与缓存指标：`verification/model-sort-desktop.png`
 - 手机最近 5 分钟滚动窗口：`verification/rolling-5m-mobile.png`
 - 桌面最近 1 小时滚动窗口：`verification/rolling-1h-desktop.png`
+- 浮动组件置顶覆盖在桌面窗口上：`verification/widget-desktop-over-window.png`
+- 浮动组件自动隐藏后的完整桌面：`verification/widget-desktop-auto-hidden.png`
+- 右边缘自动隐藏抓取区特写：`verification/widget-auto-hidden-right.png`
 
 ## 项目结构
 
@@ -301,5 +421,12 @@ tests/test_launcher_scripts.py 持久启动脚本测试
 package.json              Playwright 开发依赖与浏览器测试命令
 dashboard-task.bat        安装/启动/状态/停止/卸载入口
 manage-dashboard.ps1      Task Scheduler 与隐藏服务包装器
+widget-task.bat           浮动组件安装/启动/状态/停止/卸载入口
+build-widget.bat          浮动组件本地发布入口
+widget/widget.ps1         WPF 浮动窗口、托盘、拖动、停靠和刷新
+widget/widget-common.ps1  格式化、API 解析、设置和屏幕几何
+widget/manage-widget.ps1  独立 Scheduled Task 与本地发布管理
+tests/widget_common_test.ps1 浮动组件单元测试
+tests/test_widget.py      Python 测试发现包装器
 verification/             手机与桌面浏览器截图
 ```

@@ -1,0 +1,1086 @@
+﻿[CmdletBinding()]
+param(
+    [switch]$TaskHost
+)
+
+Set-StrictMode -Version 2.0
+$ErrorActionPreference = "Stop"
+
+$script:WidgetRoot = $PSScriptRoot
+. (Join-Path $script:WidgetRoot "widget-common.ps1")
+
+$script:AppName = "CCSwitchUsageWidget"
+$script:ApiBaseUrl = "http://127.0.0.1:8787"
+$script:DashboardUrl = "$script:ApiBaseUrl/"
+$script:StateRoot = Join-Path $env:LOCALAPPDATA $script:AppName
+$script:LogRoot = Join-Path $script:StateRoot "logs"
+$script:SettingsPath = Join-Path $script:StateRoot "settings.json"
+$script:RuntimePath = Join-Path $script:StateRoot "runtime.json"
+$script:WidgetLogPath = Join-Path $script:LogRoot "widget.log"
+$script:DashboardStartOutLog = Join-Path $script:LogRoot "dashboard-start.out.log"
+$script:DashboardStartErrLog = Join-Path $script:LogRoot "dashboard-start.err.log"
+$script:ManifestPath = Join-Path $script:WidgetRoot "manifest.json"
+
+$script:Window = $null
+$script:Application = $null
+$script:NotifyIcon = $null
+$script:TrayIcon = $null
+$script:TrayBitmap = $null
+$script:RefreshTimer = $null
+$script:RetryTimer = $null
+$script:InteractionTimer = $null
+$script:HttpClient = $null
+$script:Settings = $null
+$script:LastUsage = $null
+$script:LastRow1 = "Token 获取中 · 缓存 —"
+$script:LastRow2 = "≈ ¥— · 正在连接本地看板"
+$script:LastSuccessAt = $null
+$script:LastConnectionState = "loading"
+$script:PointerPressed = $false
+$script:Dragging = $false
+$script:PressCursor = $null
+$script:PressRect = $null
+$script:LastClickAt = $null
+$script:LastClickPoint = $null
+$script:IsHidden = $false
+$script:HideDeadline = $null
+$script:Refreshing = $false
+$script:LastLauncherAttemptAt = $null
+$script:Exiting = $false
+$script:DisplaySettingsHandler = $null
+$script:PinMenuItem = $null
+$script:Mutex = $null
+
+function Initialize-WidgetDirectories {
+    foreach ($path in @($script:StateRoot, $script:LogRoot)) {
+        if (-not (Test-Path -LiteralPath $path)) {
+            New-Item -ItemType Directory -Path $path -Force | Out-Null
+        }
+    }
+}
+
+function Rotate-WidgetLog {
+    param(
+        [string]$Path,
+        [long]$MaximumBytes = 2097152
+    )
+
+    if ((Test-Path -LiteralPath $Path) -and (Get-Item -LiteralPath $Path).Length -gt $MaximumBytes) {
+        $backup = "$Path.1"
+        if (Test-Path -LiteralPath $backup) {
+            Remove-Item -LiteralPath $backup -Force
+        }
+        Move-Item -LiteralPath $Path -Destination $backup
+    }
+}
+
+function Write-WidgetLog {
+    param(
+        [string]$Level,
+        [string]$Message
+    )
+
+    try {
+        Initialize-WidgetDirectories
+        Rotate-WidgetLog -Path $script:WidgetLogPath
+        $timestamp = (Get-Date).ToUniversalTime().ToString("o")
+        $line = "$timestamp level=$Level $Message"
+        Add-Content -LiteralPath $script:WidgetLogPath -Value $line -Encoding UTF8
+    } catch {
+        # Logging must never take the widget down.
+    }
+}
+
+function Write-WidgetRuntime {
+    param([string]$State)
+
+    try {
+        Initialize-WidgetDirectories
+        $windowHandle = [IntPtr]::Zero
+        $rect = $null
+        $topmost = $false
+        if ($null -ne $script:Window) {
+            $windowHandle = Get-WidgetWindowHandle
+            $rect = Get-WidgetWindowRect
+            if ($windowHandle -ne [IntPtr]::Zero) {
+                $topmost = (
+                    ([CcsWidgetNative.Native]::GetWindowLong($windowHandle, -20) -band 0x00000008) -ne 0
+                )
+            }
+        }
+        $payload = [ordered]@{
+            app = "CCSwitchUsageWidget"
+            state = $State
+            pid = $PID
+            taskHost = [bool]$TaskHost
+            updatedAt = (Get-Date).ToUniversalTime().ToString("o")
+            windowHandle = if ($windowHandle -ne [IntPtr]::Zero) { $windowHandle.ToInt64() } else { $null }
+            topmost = [bool]$topmost
+            hidden = [bool]$script:IsHidden
+            row1 = [string]$script:LastRow1
+            row2 = [string]$script:LastRow2
+            connectionState = [string]$script:LastConnectionState
+            settings = $script:Settings
+            lastSuccessAt = $script:LastSuccessAt
+            totals = if ($script:LastUsage) {
+                [ordered]@{
+                    totalTokens = $script:LastUsage.TotalTokens
+                    cacheHitRate = $script:LastUsage.CacheHitRate
+                    costCny = $script:LastUsage.CostCny
+                    generatedAt = $script:LastUsage.GeneratedAt
+                }
+            } else {
+                $null
+            }
+            window = if ($rect) {
+                [ordered]@{
+                    left = [int][math]::Round($rect.Left)
+                    top = [int][math]::Round($rect.Top)
+                    width = [int][math]::Round($rect.Width)
+                    height = [int][math]::Round($rect.Height)
+                }
+            } else {
+                $null
+            }
+        }
+        $temporaryPath = "$script:RuntimePath.tmp"
+        $payload | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath $temporaryPath -Encoding UTF8
+        Move-Item -LiteralPath $temporaryPath -Destination $script:RuntimePath -Force
+    } catch {
+        Write-WidgetLog -Level "warn" -Message "runtime_write_failed error=$($_.Exception.Message)"
+    }
+}
+
+function Save-WidgetSettings {
+    try {
+        Write-WidgetSettings -Path $script:SettingsPath -Settings $script:Settings
+    } catch {
+        Write-WidgetLog -Level "warn" -Message "settings_save_failed error=$($_.Exception.Message)"
+    }
+}
+
+function Get-WidgetScreens {
+    return @(
+        [System.Windows.Forms.Screen]::AllScreens | ForEach-Object {
+            New-WidgetScreen `
+                -DeviceName $_.DeviceName `
+                -Primary $_.Primary `
+                -Left $_.Bounds.Left `
+                -Top $_.Bounds.Top `
+                -Width $_.Bounds.Width `
+                -Height $_.Bounds.Height `
+                -WorkingLeft $_.WorkingArea.Left `
+                -WorkingTop $_.WorkingArea.Top `
+                -WorkingWidth $_.WorkingArea.Width `
+                -WorkingHeight $_.WorkingArea.Height
+        }
+    )
+}
+
+function Get-WidgetWindowHandle {
+    if ($null -eq $script:Window) {
+        return [IntPtr]::Zero
+    }
+    $helper = New-Object System.Windows.Interop.WindowInteropHelper($script:Window)
+    return $helper.Handle
+}
+
+function Get-WidgetWindowRect {
+    if ($null -eq $script:Window) {
+        return $null
+    }
+    $handle = Get-WidgetWindowHandle
+    if ($handle -eq [IntPtr]::Zero -or -not [CcsWidgetNative.Native]::IsWindow($handle)) {
+        return $null
+    }
+    $nativeRect = New-Object CcsWidgetNative.Native+RECT
+    if (-not [CcsWidgetNative.Native]::GetWindowRect($handle, [ref]$nativeRect)) {
+        return $null
+    }
+    return New-WidgetRect `
+        -Left $nativeRect.Left `
+        -Top $nativeRect.Top `
+        -Width ($nativeRect.Right - $nativeRect.Left) `
+        -Height ($nativeRect.Bottom - $nativeRect.Top)
+}
+
+function Move-WidgetWindow {
+    param(
+        [double]$Left,
+        [double]$Top,
+        [switch]$NoSize
+    )
+
+    if ($null -eq $script:Window) {
+        return
+    }
+    $handle = Get-WidgetWindowHandle
+    if ($handle -eq [IntPtr]::Zero) {
+        return
+    }
+    $flags = 0x0004 -bor 0x0010 -bor 0x0040
+    if ($NoSize) {
+        $flags = $flags -bor 0x0001
+    }
+    [CcsWidgetNative.Native]::SetWindowPos(
+        $handle,
+        [IntPtr](-1),
+        [int][math]::Round($Left),
+        [int][math]::Round($Top),
+        0,
+        0,
+        $flags
+    ) | Out-Null
+}
+
+function Get-CursorPoint {
+    $point = New-Object CcsWidgetNative.Native+POINT
+    [CcsWidgetNative.Native]::GetCursorPos([ref]$point) | Out-Null
+    return [pscustomobject][ordered]@{
+        X = [double]$point.X
+        Y = [double]$point.Y
+    }
+}
+
+function Get-WidgetTickMilliseconds {
+    return [long](
+        ([System.Diagnostics.Stopwatch]::GetTimestamp() * 1000.0) /
+        [System.Diagnostics.Stopwatch]::Frequency
+    )
+}
+
+function Test-PointInsideRect {
+    param(
+        $Point,
+        $Rect
+    )
+
+    return (
+        $Point.X -ge $Rect.Left -and
+        $Point.X -lt $Rect.Right -and
+        $Point.Y -ge $Rect.Top -and
+        $Point.Y -lt $Rect.Bottom
+    )
+}
+
+function Sync-WidgetSettingsScreen {
+    param(
+        $Placement
+    )
+
+    $script:Settings = $Placement.Settings
+    Save-WidgetSettings
+}
+
+function Apply-WidgetPlacement {
+    param(
+        [bool]$Hidden
+    )
+
+    $rect = Get-WidgetWindowRect
+    $width = $script:WidgetDefaultWidth
+    $height = $script:WidgetDefaultHeight
+    if ($rect) {
+        $width = $rect.Width
+        $height = $rect.Height
+    }
+    $placement = Resolve-WidgetPlacement `
+        -Settings $script:Settings `
+        -Screens (Get-WidgetScreens) `
+        -WindowWidth $width `
+        -WindowHeight $height `
+        -Hidden $Hidden
+    Move-WidgetWindow -Left $placement.Left -Top $placement.Top
+    $script:IsHidden = $placement.Hidden
+    $script:HideDeadline = $null
+    Sync-WidgetSettingsScreen -Placement $placement
+    Update-WidgetCue
+    $runtimeState = if ($script:IsHidden) { "hidden" } else { "visible" }
+    Write-WidgetRuntime -State $runtimeState
+}
+
+function Show-WidgetFully {
+    Apply-WidgetPlacement -Hidden $false
+}
+
+function Hide-WidgetAtEdge {
+    if (-not $script:Settings.Pinned -and $script:Settings.Edge -ne "none") {
+        Apply-WidgetPlacement -Hidden $true
+    }
+}
+
+function Update-WidgetCue {
+    if ($null -eq $script:Window) {
+        return
+    }
+    $pinCue = $script:Window.FindName("PinCue")
+    if ($null -eq $pinCue) {
+        return
+    }
+    if ($script:Settings.Pinned) {
+        $pinCue.Opacity = 1.0
+        $pinCue.ToolTip = "已固定，保持完整显示"
+    } else {
+        $pinCue.Opacity = 0.34
+        $pinCue.ToolTip = "自动隐藏"
+    }
+    if ($null -ne $script:PinMenuItem) {
+        $script:PinMenuItem.Checked = [bool]$script:Settings.Pinned
+    }
+}
+
+function Set-WidgetTextRows {
+    param(
+        [string]$Row1,
+        [string]$Row2,
+        [string]$State
+    )
+
+    $script:LastRow1 = $Row1
+    $script:LastRow2 = $Row2
+    $script:LastConnectionState = $State
+    if ($null -ne $script:Window) {
+        $primary = $script:Window.FindName("PrimaryText")
+        $secondary = $script:Window.FindName("SecondaryText")
+        if ($primary) {
+            $primary.Text = $Row1
+        }
+        if ($secondary) {
+            $secondary.Text = $Row2
+        }
+    }
+    Write-WidgetRuntime -State "running"
+}
+
+function Open-Dashboard {
+    try {
+        Start-Process $script:DashboardUrl | Out-Null
+    } catch {
+        Write-WidgetLog -Level "warn" -Message "open_dashboard_failed error=$($_.Exception.Message)"
+    }
+}
+
+function Get-WidgetManifestValue {
+    param(
+        [string]$Name,
+        [string]$DefaultValue
+    )
+
+    if (-not (Test-Path -LiteralPath $script:ManifestPath)) {
+        return $DefaultValue
+    }
+    try {
+        $manifest = Get-Content -LiteralPath $script:ManifestPath -Raw | ConvertFrom-Json
+        if ($manifest.PSObject.Properties[$Name] -and $manifest.$Name) {
+            return [string]$manifest.$Name
+        }
+    } catch {
+        Write-WidgetLog -Level "warn" -Message "manifest_read_failed error=$($_.Exception.Message)"
+    }
+    return $DefaultValue
+}
+
+function Start-DashboardDurably {
+    $now = Get-WidgetTickMilliseconds
+    if (
+        $null -ne $script:LastLauncherAttemptAt -and
+        ($now - $script:LastLauncherAttemptAt) -lt 90000
+    ) {
+        return $false
+    }
+    $managerPath = Get-WidgetManifestValue `
+        -Name "dashboardManagerPath" `
+        -DefaultValue (Join-Path (Split-Path -Parent $script:WidgetRoot) "manage-dashboard.ps1")
+    if (-not (Test-Path -LiteralPath $managerPath)) {
+        Write-WidgetLog -Level "warn" -Message "dashboard_manager_missing path=$managerPath"
+        return $false
+    }
+    try {
+        Initialize-WidgetDirectories
+        Rotate-WidgetLog -Path $script:DashboardStartOutLog
+        Rotate-WidgetLog -Path $script:DashboardStartErrLog
+        $escapedManagerPath = $managerPath.Replace('"', '""')
+        $arguments = (
+            '-NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass ' +
+            "-File `"$escapedManagerPath`" -Action start"
+        )
+        Start-Process `
+            -FilePath "powershell.exe" `
+            -ArgumentList $arguments `
+            -WindowStyle Hidden `
+            -RedirectStandardOutput $script:DashboardStartOutLog `
+            -RedirectStandardError $script:DashboardStartErrLog | Out-Null
+        $script:LastLauncherAttemptAt = $now
+        Write-WidgetLog -Level "info" -Message "dashboard_start_requested manager=$managerPath"
+        return $true
+    } catch {
+        Write-WidgetLog -Level "error" -Message "dashboard_start_failed error=$($_.Exception.Message)"
+        return $false
+    }
+}
+
+function Schedule-WidgetRefreshRetry {
+    if ($null -eq $script:RetryTimer) {
+        $script:RetryTimer = New-Object System.Windows.Threading.DispatcherTimer
+        $script:RetryTimer.Interval = [TimeSpan]::FromSeconds(4)
+        $script:RetryTimer.Add_Tick({
+            $script:RetryTimer.Stop()
+            Refresh-WidgetUsage -AllowLauncherStart $false
+        })
+    }
+    $script:RetryTimer.Stop()
+    $script:RetryTimer.Start()
+}
+
+function Refresh-WidgetUsage {
+    param(
+        [bool]$AllowLauncherStart = $true
+    )
+
+    if ($script:Refreshing -or $script:Exiting) {
+        return
+    }
+    $script:Refreshing = $true
+    try {
+        $today = Get-ShanghaiToday
+        $uri = "$script:ApiBaseUrl/api/usage?start=$today&end=$today"
+        try {
+            $response = $script:HttpClient.GetAsync($uri).GetAwaiter().GetResult()
+            $response.EnsureSuccessStatusCode() | Out-Null
+            $json = $response.Content.ReadAsStringAsync().GetAwaiter().GetResult()
+            $usage = ConvertFrom-WidgetUsageJson -Json $json
+            if ($usage.TotalTokens -lt 0 -or $usage.CostCny -lt 0) {
+                throw "Usage response contained a negative total."
+            }
+            if (
+                $null -ne $usage.CacheHitRate -and
+                ($usage.CacheHitRate -lt 0 -or $usage.CacheHitRate -gt 1)
+            ) {
+                throw "Usage response contained an invalid cache hit rate."
+            }
+            $rows = Get-WidgetDisplayRows -State "data" -Usage $usage
+            $script:LastUsage = $usage
+            $script:LastSuccessAt = (Get-Date).ToUniversalTime().ToString("o")
+            Set-WidgetTextRows -Row1 $rows.Row1 -Row2 $rows.Row2 -State "connected"
+            Write-WidgetLog -Level "info" -Message "refresh_ok date=$today total_tokens=$($usage.TotalTokens) cache_hit_rate=$($usage.CacheHitRate) cost_cny=$($usage.CostCny)"
+        } catch {
+            $message = $_.Exception.Message.Replace("`r", " ").Replace("`n", " ")
+            Write-WidgetLog -Level "warn" -Message "refresh_failed date=$today error=$message"
+            $launcherStarted = $false
+            if ($AllowLauncherStart) {
+                $launcherStarted = Start-DashboardDurably
+            }
+            if ($launcherStarted) {
+                if ($script:LastUsage) {
+                    $rows = Get-WidgetDisplayRows `
+                        -State "data" `
+                        -Usage $script:LastUsage `
+                        -Detail "正在启动本地看板"
+                } else {
+                    $rows = Get-WidgetDisplayRows -State "loading" -Detail "正在启动本地看板"
+                }
+                Set-WidgetTextRows -Row1 $rows.Row1 -Row2 $rows.Row2 -State "starting"
+                Schedule-WidgetRefreshRetry
+            } elseif ($script:LastUsage) {
+                $rows = Get-WidgetDisplayRows `
+                    -State "data" `
+                    -Usage $script:LastUsage `
+                    -Detail "本地看板离线"
+                Set-WidgetTextRows -Row1 $rows.Row1 -Row2 $rows.Row2 -State "offline"
+            } else {
+                $rows = Get-WidgetDisplayRows -State "offline"
+                Set-WidgetTextRows -Row1 $rows.Row1 -Row2 $rows.Row2 -State "offline"
+            }
+        }
+    } finally {
+        $script:Refreshing = $false
+    }
+}
+
+function Toggle-WidgetPinned {
+    $script:Settings.Pinned = -not $script:Settings.Pinned
+    if ($script:Settings.Pinned -and $script:Settings.Edge -eq "none") {
+        $script:Settings.Edge = "right"
+    }
+    Apply-WidgetPlacement -Hidden $false
+    if (-not $script:Settings.Pinned -and $script:Settings.Edge -ne "none") {
+        $script:HideDeadline = (Get-WidgetTickMilliseconds) + 700
+    }
+    Update-WidgetCue
+    Write-WidgetLog -Level "info" -Message "pin_toggled pinned=$($script:Settings.Pinned) edge=$($script:Settings.Edge)"
+}
+
+function Reset-WidgetPosition {
+    $pinned = [bool]$script:Settings.Pinned
+    $script:Settings = [pscustomobject][ordered]@{
+        Version = 1
+        Pinned = $pinned
+        Edge = "right"
+        Left = $null
+        Top = $null
+        ScreenDeviceName = $null
+        ScreenBounds = $null
+    }
+    Apply-WidgetPlacement -Hidden (-not $pinned)
+    Save-WidgetSettings
+    Write-WidgetLog -Level "info" -Message "position_reset"
+}
+
+function Complete-WidgetDrag {
+    $rect = Get-WidgetWindowRect
+    if ($null -eq $rect) {
+        return
+    }
+    $centerPoint = [System.Drawing.Point]::new(
+        [int][math]::Round(($rect.Left + $rect.Right) / 2),
+        [int][math]::Round(($rect.Top + $rect.Bottom) / 2)
+    )
+    $screen = [System.Windows.Forms.Screen]::FromPoint($centerPoint)
+    $workingArea = New-WidgetRect `
+        -Left $screen.WorkingArea.Left `
+        -Top $screen.WorkingArea.Top `
+        -Width $screen.WorkingArea.Width `
+        -Height $screen.WorkingArea.Height
+    $edge = Get-WidgetNearestEdge `
+        -Rect $rect `
+        -WorkingArea $workingArea `
+        -Threshold 48 `
+        -Force:$script:Settings.Pinned
+
+    if ($edge -ne "none") {
+        $script:Settings.Edge = $edge
+        $script:Settings.Left = $rect.Left
+        $script:Settings.Top = $rect.Top
+        Apply-WidgetPlacement -Hidden $false
+        if (-not $script:Settings.Pinned) {
+            $script:HideDeadline = (Get-WidgetTickMilliseconds) + 650
+        }
+        Write-WidgetLog -Level "info" -Message "docked edge=$edge pinned=$($script:Settings.Pinned)"
+        return
+    }
+
+    $clamped = Clamp-WidgetRectWithinArea -Rect $rect -WorkingArea $workingArea
+    Move-WidgetWindow -Left $clamped.Left -Top $clamped.Top
+    $script:Settings.Edge = "none"
+    $script:Settings.Left = $clamped.Left
+    $script:Settings.Top = $clamped.Top
+    $screenBounds = "{0},{1},{2},{3}" -f `
+        $screen.Bounds.Left, `
+        $screen.Bounds.Top, `
+        $screen.Bounds.Width, `
+        $screen.Bounds.Height
+    $script:Settings.ScreenDeviceName = $screen.DeviceName
+    $script:Settings.ScreenBounds = $screenBounds
+    $script:IsHidden = $false
+    Save-WidgetSettings
+    Update-WidgetCue
+    Write-WidgetRuntime -State "visible"
+    Write-WidgetLog -Level "info" -Message "floating left=$($clamped.Left) top=$($clamped.Top)"
+}
+
+function Invoke-WidgetInteractionTick {
+    if ($null -eq $script:Window -or $script:Exiting) {
+        return
+    }
+    $rect = Get-WidgetWindowRect
+    if ($null -eq $rect) {
+        return
+    }
+    $cursor = Get-CursorPoint
+    $inside = Test-PointInsideRect -Point $cursor -Rect $rect
+    $now = Get-WidgetTickMilliseconds
+
+    if ($script:IsHidden) {
+        if ($inside) {
+            Show-WidgetFully
+        }
+        return
+    }
+
+    if ($script:Settings.Pinned -or $script:Settings.Edge -eq "none" -or $script:Dragging) {
+        $script:HideDeadline = $null
+        return
+    }
+    if ($inside) {
+        $script:HideDeadline = $null
+        return
+    }
+    if ($null -eq $script:HideDeadline) {
+        $script:HideDeadline = $now + 500
+    } elseif ($now -ge $script:HideDeadline) {
+        Hide-WidgetAtEdge
+    }
+}
+
+function Register-DisplayChangeHandler {
+    $script:DisplaySettingsHandler = [System.EventHandler]{
+        param($sender, $eventArgs)
+        if ($null -eq $script:Window -or $script:Exiting) {
+            return
+        }
+        $script:Window.Dispatcher.BeginInvoke(
+            [Action]{
+                Write-WidgetLog -Level "info" -Message "display_configuration_changed"
+                Apply-WidgetPlacement -Hidden (-not $script:Settings.Pinned -and $script:Settings.Edge -ne "none")
+            }
+        ) | Out-Null
+    }
+    [Microsoft.Win32.SystemEvents]::add_DisplaySettingsChanged($script:DisplaySettingsHandler)
+}
+
+function Create-WidgetTrayIcon {
+    $script:TrayBitmap = New-Object System.Drawing.Bitmap 32, 32
+    $graphics = [System.Drawing.Graphics]::FromImage($script:TrayBitmap)
+    try {
+        $graphics.SmoothingMode = [System.Drawing.Drawing2D.SmoothingMode]::AntiAlias
+        $graphics.Clear([System.Drawing.Color]::Transparent)
+        $tealBrush = New-Object System.Drawing.SolidBrush ([System.Drawing.Color]::FromArgb(255, 11, 95, 87))
+        $whitePen = New-Object System.Drawing.Pen ([System.Drawing.Color]::White), 2.4
+        try {
+            $graphics.FillEllipse($tealBrush, 1, 1, 30, 30)
+            $graphics.DrawLine($whitePen, 8, 23, 8, 18)
+            $graphics.DrawLine($whitePen, 14, 23, 14, 13)
+            $graphics.DrawLine($whitePen, 20, 23, 20, 9)
+            $graphics.DrawLine($whitePen, 6, 25, 25, 25)
+        } finally {
+            $tealBrush.Dispose()
+            $whitePen.Dispose()
+        }
+        $script:TrayIcon = [System.Drawing.Icon]::FromHandle($script:TrayBitmap.GetHicon())
+    } finally {
+        $graphics.Dispose()
+    }
+}
+
+function Initialize-WidgetTray {
+    Create-WidgetTrayIcon
+    $script:NotifyIcon = New-Object System.Windows.Forms.NotifyIcon
+    $script:NotifyIcon.Icon = $script:TrayIcon
+    $script:NotifyIcon.Text = "CC Switch 今日用量"
+    $script:NotifyIcon.Visible = $true
+
+    $menu = New-Object System.Windows.Forms.ContextMenuStrip
+    $menu.Font = New-Object System.Drawing.Font "Microsoft YaHei UI", 9
+    $script:PinMenuItem = New-Object System.Windows.Forms.ToolStripMenuItem "固定显示"
+    $script:PinMenuItem.CheckOnClick = $false
+    $script:PinMenuItem.Add_Click({ Toggle-WidgetPinned })
+
+    $refreshItem = New-Object System.Windows.Forms.ToolStripMenuItem "立即刷新"
+    $refreshItem.Add_Click({ Refresh-WidgetUsage })
+
+    $openItem = New-Object System.Windows.Forms.ToolStripMenuItem "打开完整看板"
+    $openItem.Add_Click({ Open-Dashboard })
+
+    $resetItem = New-Object System.Windows.Forms.ToolStripMenuItem "重置位置"
+    $resetItem.Add_Click({ Reset-WidgetPosition })
+
+    $exitItem = New-Object System.Windows.Forms.ToolStripMenuItem "退出"
+    $exitItem.Add_Click({ Exit-Widget })
+
+    $menu.Items.Add($script:PinMenuItem) | Out-Null
+    $menu.Items.Add($refreshItem) | Out-Null
+    $menu.Items.Add($openItem) | Out-Null
+    $menu.Items.Add((New-Object System.Windows.Forms.ToolStripSeparator)) | Out-Null
+    $menu.Items.Add($resetItem) | Out-Null
+    $menu.Items.Add($exitItem) | Out-Null
+    $script:NotifyIcon.ContextMenuStrip = $menu
+    $script:NotifyIcon.Add_DoubleClick({ Open-Dashboard })
+    Update-WidgetCue
+}
+
+function Initialize-WidgetWindow {
+    $xaml = @"
+<Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="CC Switch Usage Widget"
+        Width="392"
+        Height="102"
+        WindowStyle="None"
+        ResizeMode="NoResize"
+        AllowsTransparency="True"
+        Background="Transparent"
+        ShowInTaskbar="False"
+        Topmost="True"
+        ShowActivated="False"
+        SnapsToDevicePixels="True"
+        UseLayoutRounding="True"
+        FontFamily="Segoe UI, Microsoft YaHei UI"
+        Opacity="0">
+    <Border x:Name="Surface"
+            Margin="8"
+            CornerRadius="10"
+            Background="#FEFCF7"
+            BorderBrush="#CBD5CF"
+            BorderThickness="1"
+            SnapsToDevicePixels="True">
+        <Border.Effect>
+            <DropShadowEffect Color="#17211F"
+                              BlurRadius="18"
+                              ShadowDepth="3"
+                              Direction="270"
+                              Opacity="0.24"
+                              RenderingBias="Performance" />
+        </Border.Effect>
+        <Grid Margin="15,8,14,7">
+            <Grid.RowDefinitions>
+                <RowDefinition Height="46" />
+                <RowDefinition Height="24" />
+            </Grid.RowDefinitions>
+            <Grid Grid.Row="0">
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="9" />
+                    <ColumnDefinition Width="*" />
+                    <ColumnDefinition Width="16" />
+                </Grid.ColumnDefinitions>
+                <StackPanel Grid.Column="0"
+                            Width="4"
+                            HorizontalAlignment="Left"
+                            VerticalAlignment="Center">
+                    <Rectangle Width="3" Height="15" RadiusX="1.5" RadiusY="1.5" Fill="#A9B6B0" />
+                    <Rectangle Width="3" Height="7" Margin="0,4,0,0" RadiusX="1.5" RadiusY="1.5" Fill="#C9D2CE" />
+                </StackPanel>
+                <TextBlock x:Name="PrimaryText"
+                           Grid.Column="1"
+                           Margin="7,0,8,0"
+                           VerticalAlignment="Center"
+                           FontSize="20"
+                           FontWeight="SemiBold"
+                           Foreground="#17211F"
+                           Text="Token 获取中 · 缓存 —"
+                           TextTrimming="CharacterEllipsis"
+                           AutomationProperties.Name="今日 Token 与缓存命中率" />
+                <Viewbox Grid.Column="2"
+                         Width="12"
+                         Height="12"
+                         HorizontalAlignment="Right"
+                         VerticalAlignment="Center">
+                    <Canvas x:Name="PinCue" Width="12" Height="12">
+                        <Path Fill="#0B5F57"
+                              Data="M 4,0 L 8,0 L 8,3 L 7,4 L 7,7 L 10,10 L 2,10 L 5,7 L 5,4 L 4,3 Z" />
+                    </Canvas>
+                </Viewbox>
+            </Grid>
+            <TextBlock x:Name="SecondaryText"
+                       Grid.Row="1"
+                       Margin="16,0,2,0"
+                       VerticalAlignment="Center"
+                       FontSize="13"
+                       FontWeight="SemiBold"
+                       Foreground="#C56A19"
+                       Text="≈ ¥— · 正在连接本地看板"
+                       TextTrimming="CharacterEllipsis"
+                       AutomationProperties.Name="今日估算人民币费用" />
+        </Grid>
+    </Border>
+</Window>
+"@
+
+    $script:Window = [System.Windows.Markup.XamlReader]::Parse($xaml)
+    $script:Window.SizeToContent = [System.Windows.SizeToContent]::Manual
+    $script:Window.MinWidth = $script:WidgetDefaultWidth
+    $script:Window.MaxWidth = $script:WidgetDefaultWidth
+    $script:Window.MinHeight = $script:WidgetDefaultHeight
+    $script:Window.MaxHeight = $script:WidgetDefaultHeight
+    $script:Window.Width = $script:WidgetDefaultWidth
+    $script:Window.Height = $script:WidgetDefaultHeight
+    $script:Window.Add_MouseLeftButtonDown({
+        param($sender, $eventArgs)
+        if ($script:Exiting) {
+            return
+        }
+        $script:PointerPressed = $true
+        $script:Dragging = $false
+        $script:PressCursor = Get-CursorPoint
+        $script:PressRect = Get-WidgetWindowRect
+        $script:Window.CaptureMouse() | Out-Null
+        $eventArgs.Handled = $true
+    })
+    $script:Window.Add_MouseMove({
+        param($sender, $eventArgs)
+        if (-not $script:PointerPressed -or $null -eq $script:PressRect) {
+            return
+        }
+        if ($eventArgs.LeftButton -ne [System.Windows.Input.MouseButtonState]::Pressed) {
+            return
+        }
+        $cursor = Get-CursorPoint
+        $deltaX = $cursor.X - $script:PressCursor.X
+        $deltaY = $cursor.Y - $script:PressCursor.Y
+        if (-not $script:Dragging -and [math]::Sqrt(($deltaX * $deltaX) + ($deltaY * $deltaY)) -ge 5) {
+            $script:Dragging = $true
+            $script:LastClickAt = $null
+            $script:LastClickPoint = $null
+        }
+        if ($script:Dragging) {
+            Move-WidgetWindow `
+                -Left ($script:PressRect.Left + $deltaX) `
+                -Top ($script:PressRect.Top + $deltaY) `
+                -NoSize
+            $eventArgs.Handled = $true
+        }
+    })
+    $script:Window.Add_MouseLeftButtonUp({
+        param($sender, $eventArgs)
+        if (-not $script:PointerPressed) {
+            return
+        }
+        $script:PointerPressed = $false
+        $script:Window.ReleaseMouseCapture()
+        $wasDragging = $script:Dragging
+        $script:Dragging = $false
+        if ($wasDragging) {
+            Complete-WidgetDrag
+            $eventArgs.Handled = $true
+            return
+        }
+
+        $now = Get-WidgetTickMilliseconds
+        $point = Get-CursorPoint
+        $isDoubleClick = (
+            $null -ne $script:LastClickAt -and
+            ($now - $script:LastClickAt) -le [System.Windows.Forms.SystemInformation]::DoubleClickTime -and
+            $null -ne $script:LastClickPoint -and
+            [math]::Abs($point.X - $script:LastClickPoint.X) -le 6 -and
+            [math]::Abs($point.Y - $script:LastClickPoint.Y) -le 6
+        )
+        if ($isDoubleClick) {
+            $script:LastClickAt = $null
+            $script:LastClickPoint = $null
+            Open-Dashboard
+        } else {
+            $script:LastClickAt = $now
+            $script:LastClickPoint = $point
+        }
+        $eventArgs.Handled = $true
+    })
+    $script:Window.Add_MouseEnter({
+        if ($script:IsHidden) {
+            Show-WidgetFully
+        } else {
+            $script:HideDeadline = $null
+        }
+    })
+    $script:Window.Add_MouseLeave({
+        if (-not $script:Settings.Pinned -and $script:Settings.Edge -ne "none") {
+            $script:HideDeadline = (Get-WidgetTickMilliseconds) + 500
+        }
+    })
+    $script:Window.Add_Closing({
+        param($sender, $eventArgs)
+        if (-not $script:Exiting) {
+            $eventArgs.Cancel = $true
+            Exit-Widget
+        }
+    })
+}
+
+function Initialize-WidgetTimers {
+    $script:RefreshTimer = New-Object System.Windows.Threading.DispatcherTimer
+    $script:RefreshTimer.Interval = [TimeSpan]::FromSeconds(30)
+    $script:RefreshTimer.Add_Tick({
+        Refresh-WidgetUsage
+    })
+    $script:RefreshTimer.Start()
+
+    $script:InteractionTimer = New-Object System.Windows.Threading.DispatcherTimer
+    $script:InteractionTimer.Interval = [TimeSpan]::FromMilliseconds(180)
+    $script:InteractionTimer.Add_Tick({
+        Invoke-WidgetInteractionTick
+    })
+    $script:InteractionTimer.Start()
+}
+
+function Exit-Widget {
+    if ($script:Exiting) {
+        return
+    }
+    $script:Exiting = $true
+    try {
+        if ($script:RefreshTimer) {
+            $script:RefreshTimer.Stop()
+        }
+        if ($script:RetryTimer) {
+            $script:RetryTimer.Stop()
+        }
+        if ($script:InteractionTimer) {
+            $script:InteractionTimer.Stop()
+        }
+        if ($script:DisplaySettingsHandler) {
+            [Microsoft.Win32.SystemEvents]::remove_DisplaySettingsChanged($script:DisplaySettingsHandler)
+        }
+        if ($script:NotifyIcon) {
+            $script:NotifyIcon.Visible = $false
+            $script:NotifyIcon.Dispose()
+        }
+        if ($script:TrayIcon) {
+            $script:TrayIcon.Dispose()
+        }
+        if ($script:TrayBitmap) {
+            $script:TrayBitmap.Dispose()
+        }
+        if ($script:HttpClient) {
+            $script:HttpClient.Dispose()
+        }
+        Write-WidgetLog -Level "info" -Message "widget_exit"
+        Write-WidgetRuntime -State "stopped"
+        if ($script:Application) {
+            $script:Application.Shutdown()
+        }
+    } catch {
+        Write-WidgetLog -Level "warn" -Message "exit_failed error=$($_.Exception.Message)"
+    } finally {
+        if ($script:Mutex -and $script:MutexCreatedNew) {
+            try {
+                $script:Mutex.ReleaseMutex()
+            } catch {
+            }
+        }
+        if ($script:Mutex) {
+            $script:Mutex.Dispose()
+        }
+    }
+}
+
+try {
+    Initialize-WidgetDirectories
+    Rotate-WidgetLog -Path $script:WidgetLogPath
+
+    $script:MutexCreatedNew = $false
+    $script:Mutex = New-Object System.Threading.Mutex(
+        $true,
+        "Local\CCSwitchUsageWidget",
+        [ref]$script:MutexCreatedNew
+    )
+    if (-not $script:MutexCreatedNew) {
+        Write-WidgetLog -Level "info" -Message "duplicate_instance_exit"
+        $script:Mutex.Dispose()
+        exit 0
+    }
+
+    Add-Type -AssemblyName PresentationFramework
+    Add-Type -AssemblyName PresentationCore
+    Add-Type -AssemblyName WindowsBase
+    Add-Type -AssemblyName System.Drawing
+    Add-Type -AssemblyName System.Windows.Forms
+    Add-Type -AssemblyName System.Net.Http
+    Add-Type -TypeDefinition @"
+using System;
+using System.Runtime.InteropServices;
+
+namespace CcsWidgetNative {
+    public static class Native {
+        [StructLayout(LayoutKind.Sequential)]
+        public struct RECT {
+            public int Left;
+            public int Top;
+            public int Right;
+            public int Bottom;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        public struct POINT {
+            public int X;
+            public int Y;
+        }
+
+        [DllImport("user32.dll", SetLastError = true)]
+        public static extern bool SetProcessDpiAwarenessContext(IntPtr dpiContext);
+
+        [DllImport("user32.dll", SetLastError = true)]
+        public static extern bool GetCursorPos(out POINT point);
+
+        [DllImport("user32.dll", SetLastError = true)]
+        public static extern bool GetWindowRect(IntPtr hWnd, out RECT rect);
+
+        [DllImport("user32.dll", SetLastError = true)]
+        public static extern bool SetWindowPos(
+            IntPtr hWnd,
+            IntPtr hWndInsertAfter,
+            int x,
+            int y,
+            int cx,
+            int cy,
+            uint flags
+        );
+
+        [DllImport("user32.dll", SetLastError = true)]
+        public static extern int GetWindowLong(IntPtr hWnd, int nIndex);
+
+        [DllImport("user32.dll")]
+        public static extern bool IsWindow(IntPtr hWnd);
+
+    }
+}
+"@
+    try {
+        [CcsWidgetNative.Native]::SetProcessDpiAwarenessContext([IntPtr](-4)) | Out-Null
+    } catch {
+        Write-WidgetLog -Level "warn" -Message "dpi_awareness_failed error=$($_.Exception.Message)"
+    }
+
+    $script:Settings = Read-WidgetSettings -Path $script:SettingsPath
+    $script:HttpClient = New-Object System.Net.Http.HttpClient
+    $script:HttpClient.Timeout = [TimeSpan]::FromSeconds(3)
+    $script:HttpClient.DefaultRequestHeaders.CacheControl = [System.Net.Http.Headers.CacheControlHeaderValue]::new()
+    $script:HttpClient.DefaultRequestHeaders.CacheControl.NoCache = $true
+
+    $script:Application = New-Object System.Windows.Application
+    $script:Application.ShutdownMode = [System.Windows.ShutdownMode]::OnExplicitShutdown
+    Initialize-WidgetWindow
+    $script:Application.MainWindow = $script:Window
+    $script:Window.Show()
+    $script:Window.UpdateLayout()
+    Write-WidgetLog `
+        -Level "info" `
+        -Message "window_layout requested=$($script:Window.Width)x$($script:Window.Height) actual=$($script:Window.ActualWidth)x$($script:Window.ActualHeight)"
+    $initialHidden = (-not $script:Settings.Pinned -and $script:Settings.Edge -ne "none")
+    Apply-WidgetPlacement -Hidden $initialHidden
+    $script:Window.Opacity = 1.0
+
+    Initialize-WidgetTray
+    Initialize-WidgetTimers
+    Register-DisplayChangeHandler
+    $initialRows = Get-WidgetDisplayRows -State "loading"
+    Set-WidgetTextRows -Row1 $initialRows.Row1 -Row2 $initialRows.Row2 -State "loading"
+    $script:Window.Dispatcher.BeginInvoke([Action]{
+        Refresh-WidgetUsage
+    }) | Out-Null
+
+    Write-WidgetLog `
+        -Level "info" `
+        -Message "widget_started pid=$PID task_host=$TaskHost settings=$script:SettingsPath"
+    $script:Application.Run($script:Window)
+} catch {
+    $message = $_.Exception.Message.Replace("`r", " ").Replace("`n", " ")
+    Write-WidgetLog -Level "error" -Message "fatal error=$message"
+    throw
+} finally {
+    if (-not $script:Exiting) {
+        $script:Exiting = $true
+        try {
+            if ($script:NotifyIcon) {
+                $script:NotifyIcon.Visible = $false
+                $script:NotifyIcon.Dispose()
+            }
+            if ($script:TrayIcon) {
+                $script:TrayIcon.Dispose()
+            }
+            if ($script:TrayBitmap) {
+                $script:TrayBitmap.Dispose()
+            }
+            if ($script:HttpClient) {
+                $script:HttpClient.Dispose()
+            }
+        } catch {
+        }
+        if ($script:Mutex -and $script:MutexCreatedNew) {
+            try {
+                $script:Mutex.ReleaseMutex()
+            } catch {
+            }
+        }
+        if ($script:Mutex) {
+            $script:Mutex.Dispose()
+        }
+    }
+}
