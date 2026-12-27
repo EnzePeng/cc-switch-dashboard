@@ -10,6 +10,8 @@ ROOT = Path(__file__).resolve().parents[1]
 TEST_SCRIPT = ROOT / "tests" / "widget_common_test.ps1"
 WIDGET_SCRIPT = ROOT / "widget" / "widget.ps1"
 WIDGET_MANAGER = ROOT / "widget" / "manage-widget.ps1"
+WIDGET_SUPERVISOR = ROOT / "widget" / "widget-supervisor.ps1"
+LIFECYCLE_COMMON = ROOT / "widget" / "lifecycle-common.ps1"
 
 
 class WidgetCommonTests(unittest.TestCase):
@@ -38,9 +40,17 @@ class WidgetCommonTests(unittest.TestCase):
     def test_widget_uses_api_and_separate_scheduled_task(self) -> None:
         widget = WIDGET_SCRIPT.read_text(encoding="utf-8")
         manager = WIDGET_MANAGER.read_text(encoding="utf-8")
+        supervisor = WIDGET_SUPERVISOR.read_text(encoding="utf-8")
+        lifecycle = LIFECYCLE_COMMON.read_text(encoding="utf-8")
         self.assertIn("/api/usage?start=$today&end=$today", widget)
-        self.assertIn('Width="220"', widget)
+        self.assertIn('Width="192"', widget)
         self.assertIn('Height="52"', widget)
+        self.assertIn('CornerRadius="14"', widget)
+        self.assertIn('Margin="0"', widget)
+        self.assertNotIn("DropShadowEffect", widget)
+        self.assertIn("SetWindowCompositionAttribute", widget)
+        self.assertIn("translucent-fallback", widget)
+        self.assertNotIn("LinearGradientBrush", widget)
         self.assertIn("GetDpiForWindow", widget)
         self.assertIn("Select-WidgetScreenForPoint", widget)
         self.assertNotIn("cc-switch.db", widget)
@@ -48,6 +58,44 @@ class WidgetCommonTests(unittest.TestCase):
         self.assertIn("CCSwitchUsageWidget", manager)
         self.assertIn("MultipleInstances IgnoreNew", manager)
         self.assertIn('"CCSwitchUsageDashboard"', manager)
+        self.assertIn("CCSwitchUsageWidgetSupervisor", manager)
+        self.assertIn("enable-autofollow", manager)
+        self.assertIn("disable-autofollow", manager)
+        self.assertIn("lifecycle-status", manager)
+        self.assertIn("New-ScheduledTaskTrigger -AtLogOn", manager)
+        self.assertIn("Local\\CCSwitchUsageWidgetSupervisor", supervisor)
+        self.assertIn("$processName", supervisor)
+        self.assertIn('"cc-switch"', lifecycle)
+
+    def test_lifecycle_command_contract(self) -> None:
+        completed = subprocess.run(
+            [
+                "powershell.exe",
+                "-NoProfile",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-File",
+                str(WIDGET_MANAGER),
+                "-Action",
+                "validate",
+                "-Json",
+            ],
+            cwd=ROOT,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            timeout=30,
+            check=False,
+        )
+        self.assertEqual(completed.returncode, 0, completed.stderr)
+        payload = json.loads(completed.stdout)
+        self.assertTrue(payload["valid"])
+        self.assertEqual(payload["supervisorTaskName"], "CCSwitchUsageWidgetSupervisor")
+        self.assertEqual(payload["lifecycleProcessName"], "cc-switch")
+        self.assertEqual(
+            payload["lifecycleCommands"],
+            ["enable-autofollow", "disable-autofollow", "lifecycle-status"],
+        )
 
 
 if __name__ == "__main__":

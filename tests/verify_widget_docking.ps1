@@ -332,7 +332,7 @@ $initialSettings = [pscustomobject][ordered]@{
     Version = 1
     Pinned = $false
     Edge = "none"
-    Left = $primary.WorkingArea.Left + (($primary.WorkingArea.Width - 220) / 2)
+    Left = $primary.WorkingArea.Left + (($primary.WorkingArea.Width - 192) / 2)
     Top = $primary.WorkingArea.Top + (($primary.WorkingArea.Height - 52) / 2)
     ScreenDeviceName = $primary.DeviceName
     ScreenBounds = "{0},{1},{2},{3}" -f `
@@ -447,6 +447,9 @@ try {
 }
 
 $final = Read-WidgetRuntime
+if ($final.glassMode -notin @("acrylic", "blur", "translucent-fallback")) {
+    $failures.Add("glass: unexpected runtime glass mode '$($final.glassMode)'") | Out-Null
+}
 $screenPayload = @(
     foreach ($screen in [System.Windows.Forms.Screen]::AllScreens) {
         [pscustomobject][ordered]@{
@@ -470,6 +473,7 @@ $payload = [ordered]@{
         width = $final.window.width
         height = $final.window.height
         topmost = $final.topmost
+        glassMode = $final.glassMode
     }
     screens = $screenPayload
     edges = @($results)

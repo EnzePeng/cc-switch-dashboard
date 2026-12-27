@@ -1,7 +1,7 @@
 ﻿Set-StrictMode -Version 2.0
 
 $script:WidgetInvariantCulture = [System.Globalization.CultureInfo]::InvariantCulture
-$script:WidgetDefaultWidth = 220.0
+$script:WidgetDefaultWidth = 192.0
 $script:WidgetDefaultHeight = 52.0
 $script:WidgetRevealPixels = 20.0
 $script:WidgetDockThreshold = 40.0

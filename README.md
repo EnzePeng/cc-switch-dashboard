@@ -125,8 +125,10 @@ Get-ScheduledTask -TaskName CCSwitchUsageDashboard |
 Electron 或其他第三方运行时。发布后的入口位于
 `%LOCALAPPDATA%\CCSwitchUsageWidget\app`，并通过独立的按需计划任务
 `CCSwitchUsageWidget` 启动。它不会修改或停止已有的 `CCSwitchUsageDashboard`
-Web 服务任务。组件目标尺寸为 `220×52` 逻辑像素，采用深色蓝绿 HUD、暖色费用和
-紧凑的双行排版。
+Web 服务任务。组件目标尺寸为 `192×52` 逻辑像素，采用 Obsidian frost 玻璃 HUD、暖色费用和
+紧凑的双行排版，四个表面圆角为 `14` 像素。窗口优先请求 Windows acrylic 桌面模糊；
+系统不支持时自动退回高对比半透明深色表面。玻璃表面直接铺满窗口，不再额外套灰色外框；
+文字和 1px 冷色边框始终保留可读对比。
 
 组件表面固定为两行：
 
@@ -155,8 +157,9 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass `
   -File .\widget\manage-widget.ps1 -Action publish
 ```
 
-`install` 只注册或更新当前用户的任务，不启动组件；`start` 才启动。重复执行 `start`
-不会创建第二个组件：计划任务使用 `MultipleInstances IgnoreNew`，脚本自身还持有
+`install` 会注册并启动一个隐藏的当前用户级生命周期监督任务；如果 `cc-switch.exe`
+已在运行，也会立即显示浮动组件。重复执行 `install` 或 `start` 不会创建第二个监督进程
+或第二个组件：两个计划任务都使用 `MultipleInstances IgnoreNew`，两个脚本还分别持有
 当前用户级命名互斥量。无需管理员权限。
 
 正常启动后，完整看板仍为 `http://127.0.0.1:8787`，浮动组件的入口为发布目录中的
@@ -180,27 +183,42 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass `
   `%LOCALAPPDATA%\CCSwitchUsageWidget\settings.json`。显示器配置变化后，启动和恢复逻辑
   会重新选择保存的屏幕；若该屏幕已不存在，则回退到主屏并限制在工作区内。
 
-### 自动启动、状态、停止与卸载
+### CC Switch 自动跟随
 
-默认安装不创建登录触发器。需要在当前用户登录时自动启动浮动组件时执行：
+隐藏任务 `CCSwitchUsageWidgetSupervisor` 使用当前用户登录触发器，只检查真实的
+`cc-switch.exe` 桌面进程，不会跟随 Python、浏览器或其他同名不匹配进程。行为如下：
+
+- CC Switch 运行时，监督器确保恰好一个 `CCSwitchUsageWidget` 任务在运行；组件继续按
+  已保存的固定或自动隐藏状态显示。
+- CC Switch 退出后，监督器在一个轮询周期内停止组件任务并清理残留组件窗口，同时保持自身
+  隐藏运行，等待 CC Switch 再次打开。
+- 自动跟随默认启用。配置位于
+  `%LOCALAPPDATA%\CCSwitchUsageWidget\lifecycle.json`。
+- 监督器日志位于 `%LOCALAPPDATA%\CCSwitchUsageWidget\logs\supervisor.log`，当前检测状态位于
+  `supervisor-runtime.json`。
+
+显式启用或关闭自动跟随：
 
 ```powershell
-.\widget-task.bat enable-autostart
+.\widget-task.bat enable-autofollow
+.\widget-task.bat disable-autofollow
 ```
 
-关闭登录自动启动但保留任务：
+关闭自动跟随会停止当前组件但保留隐藏监督器，使状态仍可检查；使用 `stop` 可同时停止二者。
+旧的 `enable-autostart` / `disable-autostart` 作为兼容别名保留。
+
+### 状态、停止与卸载
+
+手动确保生命周期已启动：
 
 ```powershell
-.\widget-task.bat disable-autostart
-```
-
-无论是否启用登录自动启动，都可以手动运行：
-
-```powershell
-.\widget-task.bat status
 .\widget-task.bat start
+.\widget-task.bat status
 .\widget-task.bat stop
 ```
+
+若自动跟随已关闭，`start` 会把组件作为手动实例启动；若自动跟随开启而 CC Switch 未运行，
+则只启动监督器并等待 CC Switch。
 
 机器可读状态：
 
@@ -209,8 +227,16 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass `
   -File .\widget\manage-widget.ps1 -Action status -Json
 ```
 
-正常状态为 `running-task-managed`，并报告进程父链、窗口位置、尺寸、`topmost` 和当前的
-两行数据。日志位于 `%LOCALAPPDATA%\CCSwitchUsageWidget\logs`。
+单独检查监督器和 CC Switch 跟随状态：
+
+```powershell
+.\widget-task.bat lifecycle-status
+powershell.exe -NoProfile -ExecutionPolicy Bypass `
+  -File .\widget\manage-widget.ps1 -Action lifecycle-status -Json
+```
+
+正常状态会同时报告组件任务、监督器和 `cc-switch.exe` 的实际 PID，并给出
+`following`、`waiting-for-cc-switch`、`disabled` 等跟随状态。
 
 卸载组件任务但保留设置和发布文件：
 
@@ -224,7 +250,8 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass `
 .\widget-task.bat uninstall --remove-data
 ```
 
-这些动作只操作 `CCSwitchUsageWidget`，不会停止或删除 `CCSwitchUsageDashboard`。
+这些动作只操作 `CCSwitchUsageWidget` 和 `CCSwitchUsageWidgetSupervisor`，不会停止或删除
+`CCSwitchUsageDashboard`，也不会关闭或重启 CC Switch 本身。
 
 ## 前台调试
 
@@ -394,6 +421,15 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass `
 
 结果写入 `verification/widget-docking-result.json`，同时刷新桌面截图。
 
+监督器状态机使用独立状态目录和可注入进程名验证，不会读取或停止真实 CC Switch：
+
+```powershell
+powershell.exe -NoProfile -ExecutionPolicy Bypass `
+  -File .\tests\verify_widget_lifecycle.ps1
+```
+
+结果写入 `verification/widget-lifecycle-result.json`。
+
 金额/Token 排序使用 Playwright 浏览器测试（Node.js 18 或更高版本）。开发依赖仅用于测试，
 不影响服务运行时：
 
@@ -421,6 +457,7 @@ npm run test:browser -- http://127.0.0.1:8787
 - 浮动组件自动隐藏后的完整桌面：`verification/widget-desktop-auto-hidden.png`
 - 右边缘自动隐藏抓取区特写：`verification/widget-auto-hidden-right.png`
 - 四边 Win32 拖动与自动隐藏结果：`verification/widget-docking-result.json`
+- 监督器状态机与单实例结果：`verification/widget-lifecycle-result.json`
 
 ## 项目结构
 
@@ -440,9 +477,12 @@ widget-task.bat           浮动组件安装/启动/状态/停止/卸载入口
 build-widget.bat          浮动组件本地发布入口
 widget/widget.ps1         WPF 浮动窗口、托盘、拖动、停靠和刷新
 widget/widget-common.ps1  格式化、API 解析、设置和屏幕几何
+widget/lifecycle-common.ps1 CC Switch 自动跟随配置与状态机
+widget/widget-supervisor.ps1 隐藏的 CC Switch 生命周期监督器
 widget/manage-widget.ps1  独立 Scheduled Task 与本地发布管理
 tests/widget_common_test.ps1 浮动组件单元测试
 tests/verify_widget_docking.ps1 四边 Win32 拖动与截图验证
+tests/verify_widget_lifecycle.ps1 监督器与单实例验证
 tests/test_widget.py      Python 测试发现包装器
 verification/             手机与桌面浏览器截图
 ```

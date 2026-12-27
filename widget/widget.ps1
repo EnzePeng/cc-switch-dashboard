@@ -36,6 +36,7 @@ $script:LastRow1 = "Token 获取中 · 缓存 —"
 $script:LastRow2 = "≈ ¥— · 正在连接本地看板"
 $script:LastSuccessAt = $null
 $script:LastConnectionState = "loading"
+$script:GlassMode = "translucent-fallback"
 $script:PointerPressed = $false
 $script:Dragging = $false
 $script:PressCursor = $null
@@ -117,6 +118,7 @@ function Write-WidgetRuntime {
             windowHandle = if ($windowHandle -ne [IntPtr]::Zero) { $windowHandle.ToInt64() } else { $null }
             topmost = [bool]$topmost
             dpi = if ($null -ne $script:Window) { Get-WidgetWindowDpi } else { $null }
+            glassMode = [string]$script:GlassMode
             hidden = [bool]$script:IsHidden
             row1 = [string]$script:LastRow1
             row2 = [string]$script:LastRow2
@@ -253,6 +255,82 @@ function Get-WidgetWindowDpi {
         return 96.0
     }
     return [double]$dpi
+}
+
+function Enable-WidgetGlass {
+    $handle = Get-WidgetWindowHandle
+    if ($handle -eq [IntPtr]::Zero) {
+        $script:GlassMode = "translucent-fallback"
+        return
+    }
+
+    $accentApplied = $false
+    $accentState = 4
+    foreach ($state in @(4, 3)) {
+        $accent = New-Object CcsWidgetNative.Native+ACCENT_POLICY
+        $accent.AccentState = $state
+        $accent.AccentFlags = 2
+        $accent.GradientColor = [Convert]::ToInt32("CC172823", 16)
+        $accent.AnimationId = 0
+        $size = [System.Runtime.InteropServices.Marshal]::SizeOf($accent)
+        $pointer = [System.Runtime.InteropServices.Marshal]::AllocHGlobal($size)
+        try {
+            [System.Runtime.InteropServices.Marshal]::StructureToPtr($accent, $pointer, $false)
+            $data = New-Object CcsWidgetNative.Native+WINDOWCOMPOSITIONATTRIBDATA
+            $data.Attrib = 19
+            $data.pvData = $pointer
+            $data.cbData = $size
+            $accentApplied = [bool][CcsWidgetNative.Native]::SetWindowCompositionAttribute(
+                $handle,
+                [ref]$data
+            )
+        } finally {
+            [System.Runtime.InteropServices.Marshal]::FreeHGlobal($pointer)
+        }
+        if ($accentApplied) {
+            $accentState = $state
+            break
+        }
+    }
+
+    $darkMode = 1
+    try {
+        [CcsWidgetNative.Native]::DwmSetWindowAttribute(
+            $handle,
+            20,
+            [ref]$darkMode,
+            4
+        ) | Out-Null
+    } catch {
+    }
+    $cornerPreference = 2
+    try {
+        [CcsWidgetNative.Native]::DwmSetWindowAttribute(
+            $handle,
+            33,
+            [ref]$cornerPreference,
+            4
+        ) | Out-Null
+        $systemBackdrop = 3
+        [CcsWidgetNative.Native]::DwmSetWindowAttribute(
+            $handle,
+            38,
+            [ref]$systemBackdrop,
+            4
+        ) | Out-Null
+    } catch {
+    }
+
+    if ($accentApplied -and $accentState -eq 4) {
+        $script:GlassMode = "acrylic"
+    } elseif ($accentApplied -and $accentState -eq 3) {
+        $script:GlassMode = "blur"
+    } else {
+        $script:GlassMode = "translucent-fallback"
+    }
+    Write-WidgetLog `
+        -Level "info" `
+        -Message "glass_mode=$script:GlassMode acrylic_supported=$accentApplied windows_build=$([Environment]::OSVersion.Version.Build)"
 }
 
 function Get-WidgetTickMilliseconds {
@@ -739,7 +817,7 @@ function Initialize-WidgetWindow {
 <Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
         Title="CC Switch Usage Widget"
-        Width="220"
+        Width="192"
         Height="52"
         WindowStyle="None"
         ResizeMode="NoResize"
@@ -755,25 +833,23 @@ function Initialize-WidgetWindow {
         TextOptions.TextHintingMode="Fixed"
         Opacity="0">
     <Border x:Name="Surface"
-            Margin="4"
-            CornerRadius="6"
-            Background="#172A26"
-            BorderBrush="#385750"
+            Margin="0"
+            CornerRadius="14"
+            Background="#D9152723"
+            BorderBrush="#806E8D86"
             BorderThickness="1"
             SnapsToDevicePixels="True">
-        <Border.Effect>
-            <DropShadowEffect Color="#000000"
-                              BlurRadius="10"
-                              ShadowDepth="2"
-                              Direction="270"
-                              Opacity="0.42"
-                              RenderingBias="Performance" />
-        </Border.Effect>
-        <Grid Margin="8,2,7,2">
+        <Grid Margin="9,6,8,6">
             <Grid.RowDefinitions>
                 <RowDefinition Height="22" />
                 <RowDefinition Height="16" />
             </Grid.RowDefinitions>
+            <Rectangle Grid.RowSpan="2"
+                       Height="1"
+                       Margin="16,1,16,0"
+                       VerticalAlignment="Top"
+                       Fill="#40FFFFFF"
+                       IsHitTestVisible="False" />
             <Grid Grid.Row="0">
                 <Grid.ColumnDefinitions>
                     <ColumnDefinition Width="4" />
@@ -981,12 +1057,6 @@ function Exit-Widget {
     } catch {
         Write-WidgetLog -Level "warn" -Message "exit_failed error=$($_.Exception.Message)"
     } finally {
-        if ($script:Mutex -and $script:MutexCreatedNew) {
-            try {
-                $script:Mutex.ReleaseMutex()
-            } catch {
-            }
-        }
         if ($script:Mutex) {
             $script:Mutex.Dispose()
         }
@@ -999,7 +1069,7 @@ try {
 
     $script:MutexCreatedNew = $false
     $script:Mutex = New-Object System.Threading.Mutex(
-        $true,
+        $false,
         "Local\CCSwitchUsageWidget",
         [ref]$script:MutexCreatedNew
     )
@@ -1035,6 +1105,21 @@ namespace CcsWidgetNative {
             public int Y;
         }
 
+        [StructLayout(LayoutKind.Sequential)]
+        public struct ACCENT_POLICY {
+            public int AccentState;
+            public int AccentFlags;
+            public int GradientColor;
+            public int AnimationId;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        public struct WINDOWCOMPOSITIONATTRIBDATA {
+            public int Attrib;
+            public IntPtr pvData;
+            public int cbData;
+        }
+
         [DllImport("user32.dll", SetLastError = true)]
         public static extern bool SetProcessDpiAwarenessContext(IntPtr dpiContext);
 
@@ -1043,6 +1128,20 @@ namespace CcsWidgetNative {
 
         [DllImport("user32.dll")]
         public static extern uint GetDpiForWindow(IntPtr hWnd);
+
+        [DllImport("user32.dll")]
+        public static extern bool SetWindowCompositionAttribute(
+            IntPtr hWnd,
+            ref WINDOWCOMPOSITIONATTRIBDATA data
+        );
+
+        [DllImport("dwmapi.dll")]
+        public static extern int DwmSetWindowAttribute(
+            IntPtr hWnd,
+            int attribute,
+            ref int value,
+            int size
+        );
 
         [DllImport("user32.dll", SetLastError = true)]
         public static extern bool GetWindowRect(IntPtr hWnd, out RECT rect);
@@ -1085,6 +1184,7 @@ namespace CcsWidgetNative {
     $script:Application.MainWindow = $script:Window
     $script:Window.Show()
     $script:Window.UpdateLayout()
+    Enable-WidgetGlass
     Write-WidgetLog `
         -Level "info" `
         -Message "window_layout requested=$($script:Window.Width)x$($script:Window.Height) actual=$($script:Window.ActualWidth)x$($script:Window.ActualHeight)"
@@ -1127,12 +1227,6 @@ namespace CcsWidgetNative {
                 $script:HttpClient.Dispose()
             }
         } catch {
-        }
-        if ($script:Mutex -and $script:MutexCreatedNew) {
-            try {
-                $script:Mutex.ReleaseMutex()
-            } catch {
-            }
         }
         if ($script:Mutex) {
             $script:Mutex.Dispose()

@@ -1,0 +1,16 @@
+﻿{
+    "passed":  true,
+    "timestamp":  "2026-12-27T17:45:03.8767689Z",
+    "injectedProcessName":  "ccswprobe",
+    "realCcSwitchTouched":  false,
+    "isolatedStateRoot":  "C:\\Users\\xiaoxin\\AppData\\Local\\Temp\\ccs-widget-lifecycle-839c8aaaf15d4d3abe07347d326f9b2b",
+    "mutexName":  "Local\\CCSwitchUsageWidgetSupervisorTest-66ccdd840d5b4f7ca14e89201c354083",
+    "firstSupervisorPid":  46612,
+    "secondSupervisorExitCode":  0,
+    "checks":  {
+                   "targetDetected":  true,
+                   "supervisorDetached":  true,
+                   "secondInstanceRejected":  true,
+                   "targetCloseDetected":  true
+               }
+}

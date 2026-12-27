@@ -1,16 +1,17 @@
 ﻿{
     "passed":  true,
-    "timestamp":  "2026-12-27T15:00:54.4420404Z",
-    "pid":  20600,
+    "timestamp":  "2026-12-27T17:48:47.5893386Z",
+    "pid":  39560,
     "dpi":  96,
     "finalEdge":  "right",
     "finalHidden":  true,
     "finalWindow":  {
                         "left":  1900,
                         "top":  550,
-                        "width":  220,
+                        "width":  192,
                         "height":  52,
-                        "topmost":  true
+                        "topmost":  true,
+                        "glassMode":  "acrylic"
                     },
     "screens":  [
                     {
@@ -27,9 +28,9 @@
                       "autoHidden":  true,
                       "dpi":  96,
                       "window":  {
-                                     "left":  -200,
+                                     "left":  -172,
                                      "top":  550,
-                                     "width":  220,
+                                     "width":  192,
                                      "height":  52
                                  }
                   },
@@ -39,9 +40,9 @@
                       "autoHidden":  true,
                       "dpi":  96,
                       "window":  {
-                                     "left":  850,
+                                     "left":  864,
                                      "top":  -32,
-                                     "width":  220,
+                                     "width":  192,
                                      "height":  52
                                  }
                   },
@@ -51,9 +52,9 @@
                       "autoHidden":  true,
                       "dpi":  96,
                       "window":  {
-                                     "left":  850,
+                                     "left":  864,
                                      "top":  1132,
-                                     "width":  220,
+                                     "width":  192,
                                      "height":  52
                                  }
                   },
@@ -65,7 +66,7 @@
                       "window":  {
                                      "left":  1900,
                                      "top":  550,
-                                     "width":  220,
+                                     "width":  192,
                                      "height":  52
                                  }
                   }

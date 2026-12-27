@@ -9,19 +9,25 @@ param(
         "publish",
         "validate",
         "enable-autostart",
-        "disable-autostart"
+        "disable-autostart",
+        "enable-autofollow",
+        "disable-autofollow",
+        "lifecycle-status"
     )]
     [string]$Action = "status",
 
     [switch]$Json,
 
-    [switch]$RemoveData
+    [switch]$RemoveData,
+
+    [string]$LifecycleProcessName = ""
 )
 
 Set-StrictMode -Version 2.0
 $ErrorActionPreference = "Stop"
 
 $TaskName = "CCSwitchUsageWidget"
+$SupervisorTaskName = "CCSwitchUsageWidgetSupervisor"
 $SourceRoot = $PSScriptRoot
 $RepositoryRoot = Split-Path -Parent $SourceRoot
 $StateRoot = Join-Path $env:LOCALAPPDATA "CCSwitchUsageWidget"
@@ -29,13 +35,21 @@ $PackageRoot = Join-Path $StateRoot "app"
 $LogRoot = Join-Path $StateRoot "logs"
 $SettingsPath = Join-Path $StateRoot "settings.json"
 $RuntimePath = Join-Path $StateRoot "runtime.json"
+$SupervisorRuntimePath = Join-Path $StateRoot "supervisor-runtime.json"
+$LifecycleSettingsPath = Join-Path $StateRoot "lifecycle.json"
 $ManagerLogPath = Join-Path $LogRoot "manager.log"
 $WidgetSourcePath = Join-Path $SourceRoot "widget.ps1"
 $CommonSourcePath = Join-Path $SourceRoot "widget-common.ps1"
+$LifecycleCommonSourcePath = Join-Path $SourceRoot "lifecycle-common.ps1"
+$SupervisorSourcePath = Join-Path $SourceRoot "widget-supervisor.ps1"
 $WidgetPackagePath = Join-Path $PackageRoot "widget.ps1"
 $CommonPackagePath = Join-Path $PackageRoot "widget-common.ps1"
+$LifecycleCommonPackagePath = Join-Path $PackageRoot "lifecycle-common.ps1"
+$SupervisorPackagePath = Join-Path $PackageRoot "widget-supervisor.ps1"
 $ManifestPath = Join-Path $PackageRoot "manifest.json"
 $DashboardManagerPath = Join-Path $RepositoryRoot "manage-dashboard.ps1"
+
+. (Join-Path $SourceRoot "lifecycle-common.ps1")
 
 function Initialize-ManagerDirectories {
     foreach ($path in @($StateRoot, $LogRoot)) {
@@ -88,6 +102,8 @@ function Publish-WidgetPackage {
     Initialize-ManagerDirectories
     Assert-PowerShellSyntax -Path $WidgetSourcePath
     Assert-PowerShellSyntax -Path $CommonSourcePath
+    Assert-PowerShellSyntax -Path $LifecycleCommonSourcePath
+    Assert-PowerShellSyntax -Path $SupervisorSourcePath
     if (-not (Test-Path -LiteralPath $DashboardManagerPath)) {
         throw "The durable dashboard manager was not found at $DashboardManagerPath"
     }
@@ -96,15 +112,19 @@ function Publish-WidgetPackage {
     }
     Copy-Item -LiteralPath $WidgetSourcePath -Destination $WidgetPackagePath -Force
     Copy-Item -LiteralPath $CommonSourcePath -Destination $CommonPackagePath -Force
+    Copy-Item -LiteralPath $LifecycleCommonSourcePath -Destination $LifecycleCommonPackagePath -Force
+    Copy-Item -LiteralPath $SupervisorSourcePath -Destination $SupervisorPackagePath -Force
 
     $manifest = [ordered]@{
         name = "CCSwitchUsageWidget"
-        version = "1.0.0"
+        version = "1.1.0"
         publishedAt = (Get-Date).ToUniversalTime().ToString("o")
         sourceRoot = $RepositoryRoot
         packageRoot = $PackageRoot
         dashboardManagerPath = $DashboardManagerPath
         entryPoint = $WidgetPackagePath
+        supervisorEntryPoint = $SupervisorPackagePath
+        lifecycleCommon = $LifecycleCommonPackagePath
     }
     $temporaryManifest = "$ManifestPath.tmp"
     $manifest | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath $temporaryManifest -Encoding UTF8
@@ -114,6 +134,8 @@ function Publish-WidgetPackage {
     return [pscustomobject][ordered]@{
         packageRoot = $PackageRoot
         entryPoint = $WidgetPackagePath
+        supervisorEntryPoint = $SupervisorPackagePath
+        lifecycleCommon = $LifecycleCommonPackagePath
         manifest = $ManifestPath
         dashboardManagerPath = $DashboardManagerPath
         publishedAt = $manifest.publishedAt
@@ -124,6 +146,8 @@ function Ensure-WidgetPackage {
     if (
         -not (Test-Path -LiteralPath $WidgetPackagePath) -or
         -not (Test-Path -LiteralPath $CommonPackagePath) -or
+        -not (Test-Path -LiteralPath $LifecycleCommonPackagePath) -or
+        -not (Test-Path -LiteralPath $SupervisorPackagePath) -or
         -not (Test-Path -LiteralPath $ManifestPath)
     ) {
         return Publish-WidgetPackage
@@ -159,8 +183,9 @@ function Get-WidgetRuntimeState {
     }
 }
 
-function Get-WidgetProcess {
+function Get-WidgetProcessList {
     $runtime = Get-WidgetRuntimeState
+    $foundProcesses = New-Object System.Collections.ArrayList
     if ($runtime -and $runtime.pid) {
         $process = Get-CimInstance Win32_Process -Filter "ProcessId = $([int]$runtime.pid)" -ErrorAction SilentlyContinue
         if (
@@ -169,17 +194,93 @@ function Get-WidgetProcess {
             $process.CommandLine -and
             $process.CommandLine.IndexOf($WidgetPackagePath, [StringComparison]::OrdinalIgnoreCase) -ge 0
         ) {
-            return $process
+            $foundProcesses.Add($process) | Out-Null
         }
     }
 
-    return Get-CimInstance Win32_Process -ErrorAction SilentlyContinue |
+    foreach ($process in @(Get-CimInstance Win32_Process -ErrorAction SilentlyContinue |
         Where-Object {
             $_.Name -eq "powershell.exe" -and
             $_.CommandLine -and
-            $_.CommandLine.IndexOf($WidgetPackagePath, [StringComparison]::OrdinalIgnoreCase) -ge 0
-        } |
-        Select-Object -First 1
+            $_.CommandLine.IndexOf($WidgetPackagePath, [StringComparison]::OrdinalIgnoreCase) -ge 0 -and
+            $_.CommandLine -match "-TaskHost"
+        })) {
+        if (-not ($foundProcesses | Where-Object { $_.ProcessId -eq $process.ProcessId })) {
+            $foundProcesses.Add($process) | Out-Null
+        }
+    }
+    return @($foundProcesses)
+}
+
+function Get-WidgetProcess {
+    return Get-WidgetProcessList | Select-Object -First 1
+}
+
+function Get-LifecycleSettingsState {
+    $settings = Read-LifecycleSettings -Path $LifecycleSettingsPath
+    if (-not [string]::IsNullOrWhiteSpace($LifecycleProcessName)) {
+        $settings.ProcessName = Normalize-LifecycleProcessName `
+            -ProcessName $LifecycleProcessName
+    }
+    return $settings
+}
+
+function Save-LifecycleSettingsState {
+    param($Settings)
+
+    Write-LifecycleSettings -Path $LifecycleSettingsPath -Settings $Settings
+}
+
+function Get-TargetProcesses {
+    param([string]$ProcessName)
+
+    return @(Get-Process -Name $ProcessName -ErrorAction SilentlyContinue)
+}
+
+function Get-SupervisorRuntimeState {
+    if (-not (Test-Path -LiteralPath $SupervisorRuntimePath)) {
+        return $null
+    }
+    try {
+        return Get-Content -LiteralPath $SupervisorRuntimePath -Raw -Encoding UTF8 |
+            ConvertFrom-Json
+    } catch {
+        return $null
+    }
+}
+
+function Get-SupervisorProcessList {
+    return @(Get-CimInstance Win32_Process -ErrorAction SilentlyContinue |
+        Where-Object {
+            $_.Name -eq "powershell.exe" -and
+            $_.CommandLine -and
+            $_.CommandLine.IndexOf(
+                $SupervisorPackagePath,
+                [StringComparison]::OrdinalIgnoreCase
+            ) -ge 0 -and
+            $_.CommandLine -match "-TaskHost"
+        })
+}
+
+function Get-SupervisorProcess {
+    return Get-SupervisorProcessList | Select-Object -First 1
+}
+
+function Get-SupervisorTaskSnapshot {
+    $task = Get-ScheduledTask -TaskName $SupervisorTaskName -ErrorAction SilentlyContinue
+    if (-not $task) {
+        return $null
+    }
+    $info = Get-ScheduledTaskInfo -TaskName $SupervisorTaskName -ErrorAction SilentlyContinue
+    $triggerCount = @($task.Triggers | Where-Object { $null -ne $_ }).Count
+    return [pscustomobject][ordered]@{
+        installed = $true
+        state = $task.State.ToString()
+        lastRunTime = if ($info) { $info.LastRunTime } else { $null }
+        lastTaskResult = if ($info) { $info.LastTaskResult } else { $null }
+        nextRunTime = if ($info) { $info.NextRunTime } else { $null }
+        automaticTrigger = [bool]($triggerCount -gt 0)
+    }
 }
 
 function Get-ProcessLineage {
@@ -231,6 +332,99 @@ function Get-WidgetWindowInspection {
     }
 }
 
+function Get-SupervisorStatus {
+    $settings = Get-LifecycleSettingsState
+    $targetProcesses = @(Get-TargetProcesses -ProcessName $settings.ProcessName)
+    $widgetProcesses = @(Get-WidgetProcessList)
+    $widgetTask = Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
+    $supervisorTask = Get-SupervisorTaskSnapshot
+    $supervisorProcess = Get-SupervisorProcess
+    $runtime = Get-SupervisorRuntimeState
+    $schedulerService = Get-CimInstance Win32_Service -Filter "Name='Schedule'" -ErrorAction SilentlyContinue
+    $schedulerServicePid = if ($schedulerService) { [int]$schedulerService.ProcessId } else { $null }
+    $lineage = @()
+    $taskSchedulerAncestor = $false
+    if ($supervisorProcess) {
+        $lineage = @(Get-ProcessLineage -ProcessId ([int]$supervisorProcess.ProcessId))
+        $taskSchedulerAncestor = @(
+            $lineage | Where-Object {
+                ($schedulerServicePid -and $_.processId -eq $schedulerServicePid) -or
+                $_.name -match "^taskhostw\.exe$" -or
+                ($_.name -match "^svchost\.exe$" -and $_.commandLine -match "Schedule")
+            }
+        ).Count -gt 0
+    }
+    $managedByTaskScheduler = [bool](
+        $supervisorProcess -and
+        $supervisorTask -and
+        $supervisorTask.state -eq "Running" -and
+        $taskSchedulerAncestor
+    )
+    $status = "stopped"
+    if (-not $supervisorTask) {
+        $status = "not-installed"
+    }
+    if ($supervisorProcess -and $managedByTaskScheduler) {
+        $status = "running-task-managed"
+    } elseif ($supervisorProcess) {
+        $status = "running-unmanaged"
+    } elseif ($supervisorTask -and $supervisorTask.state -eq "Running") {
+        $status = "task-running-no-process"
+    }
+    $action = Get-LifecycleAction `
+        -AutoFollow ([bool]$settings.AutoFollow) `
+        -SupervisorRunning ($status -eq "running-task-managed") `
+        -TargetRunning ($targetProcesses.Count -gt 0) `
+        -WidgetProcessCount $widgetProcesses.Count `
+        -WidgetTaskRunning ([bool]($widgetTask -and $widgetTask.State -eq "Running"))
+    $followState = if (-not $settings.AutoFollow) {
+        "disabled"
+    } elseif ($status -ne "running-task-managed") {
+        "supervisor-unavailable"
+    } elseif ($targetProcesses.Count -gt 0 -and $widgetProcesses.Count -eq 1) {
+        "following"
+    } elseif ($targetProcesses.Count -gt 0) {
+        "waiting-for-widget"
+    } elseif ($widgetProcesses.Count -gt 0) {
+        "waiting-to-close-widget"
+    } else {
+        "waiting-for-cc-switch"
+    }
+    return [pscustomobject][ordered]@{
+        status = $status
+        taskName = $SupervisorTaskName
+        task = $supervisorTask
+        process = if ($supervisorProcess) {
+            [pscustomobject][ordered]@{
+                processId = [int]$supervisorProcess.ProcessId
+                parentProcessId = [int]$supervisorProcess.ParentProcessId
+                name = $supervisorProcess.Name
+                commandLine = $supervisorProcess.CommandLine
+            }
+        } else {
+            $null
+        }
+        processLineage = $lineage
+        managedByTaskScheduler = $managedByTaskScheduler
+        taskSchedulerAncestor = $taskSchedulerAncestor
+        settings = $settings
+        targetProcessName = $settings.ProcessName
+        targetProcesses = @(
+            $targetProcesses | ForEach-Object {
+                [pscustomobject][ordered]@{
+                    processId = [int]$_.Id
+                    processName = $_.ProcessName
+                }
+            }
+        )
+        widgetProcessCount = $widgetProcesses.Count
+        widgetTaskRunning = [bool]($widgetTask -and $widgetTask.State -eq "Running")
+        followState = $followState
+        recommendedAction = $action
+        runtime = $runtime
+    }
+}
+
 function Get-WidgetStatus {
     $task = Get-WidgetTaskSnapshot
     $process = Get-WidgetProcess
@@ -268,6 +462,7 @@ function Get-WidgetStatus {
     } elseif ($task -and $task.state -eq "Running") {
         $status = "task-running-no-window"
     }
+    $lifecycle = Get-SupervisorStatus
 
     return [pscustomobject][ordered]@{
         status = $status
@@ -291,6 +486,8 @@ function Get-WidgetStatus {
         runtime = $runtime
         packageRoot = $PackageRoot
         settingsPath = $SettingsPath
+        lifecycleSettingsPath = $LifecycleSettingsPath
+        lifecycle = $lifecycle
         logs = [pscustomobject][ordered]@{
             manager = $ManagerLogPath
             widget = (Join-Path $LogRoot "widget.log")
@@ -362,6 +559,45 @@ function Write-WidgetStatus {
             runtime = $Status.runtime
             packageRoot = [string]$Status.packageRoot
             settingsPath = [string]$Status.settingsPath
+            lifecycleSettingsPath = [string]$Status.lifecycleSettingsPath
+            lifecycle = if ($Status.lifecycle) {
+                [ordered]@{
+                    status = [string]$Status.lifecycle.status
+                    taskName = [string]$Status.lifecycle.taskName
+                    taskState = if ($Status.lifecycle.task) {
+                        [string]$Status.lifecycle.task.state
+                    } else {
+                        $null
+                    }
+                    automaticTrigger = if ($Status.lifecycle.task) {
+                        [bool]$Status.lifecycle.task.automaticTrigger
+                    } else {
+                        $false
+                    }
+                    process = if ($Status.lifecycle.process) {
+                        [ordered]@{
+                            processId = [int]$Status.lifecycle.process.processId
+                            parentProcessId = [int]$Status.lifecycle.process.parentProcessId
+                            name = [string]$Status.lifecycle.process.name
+                            commandLine = [string]$Status.lifecycle.process.commandLine
+                        }
+                    } else {
+                        $null
+                    }
+                    managedByTaskScheduler = [bool]$Status.lifecycle.managedByTaskScheduler
+                    taskSchedulerAncestor = [bool]$Status.lifecycle.taskSchedulerAncestor
+                    autoFollow = [bool]$Status.lifecycle.settings.AutoFollow
+                    processName = [string]$Status.lifecycle.targetProcessName
+                    targetProcesses = @($Status.lifecycle.targetProcesses)
+                    widgetProcessCount = [int]$Status.lifecycle.widgetProcessCount
+                    widgetTaskRunning = [bool]$Status.lifecycle.widgetTaskRunning
+                    followState = [string]$Status.lifecycle.followState
+                    recommendedAction = [string]$Status.lifecycle.recommendedAction
+                    runtime = $Status.lifecycle.runtime
+                }
+            } else {
+                $null
+            }
             logs = [ordered]@{
                 manager = [string]$Status.logs.manager
                 widget = [string]$Status.logs.widget
@@ -407,13 +643,26 @@ function Write-WidgetStatus {
     if ($Status.runtime) {
         Write-Host "Rows: $($Status.runtime.row1) | $($Status.runtime.row2)"
     }
+    if ($Status.lifecycle) {
+        Write-Host "Lifecycle supervisor: $($Status.lifecycle.status)"
+        Write-Host "Auto-follow: $($Status.lifecycle.settings.AutoFollow)"
+        Write-Host "Follow state: $($Status.lifecycle.followState)"
+        Write-Host "Target process: $($Status.lifecycle.targetProcessName)"
+        Write-Host "Target processes: $($Status.lifecycle.targetProcesses.Count)"
+        Write-Host "Widget process count: $($Status.lifecycle.widgetProcessCount)"
+        if ($Status.lifecycle.process) {
+            Write-Host "Supervisor PID: $($Status.lifecycle.process.processId)"
+            Write-Host (
+                "Supervisor managed by Task Scheduler: " +
+                "$($Status.lifecycle.managedByTaskScheduler)"
+            )
+        }
+    }
     Write-Host "Package: $($Status.packageRoot)"
     Write-Host "Settings: $($Status.settingsPath)"
 }
 
 function Register-WidgetTask {
-    param([bool]$Autostart)
-
     Publish-WidgetPackage | Out-Null
     $powerShellPath = (Get-Command powershell.exe -CommandType Application | Select-Object -First 1).Source
     $arguments = (
@@ -433,25 +682,109 @@ function Register-WidgetTask {
         -MultipleInstances IgnoreNew `
         -ExecutionTimeLimit ([TimeSpan]::Zero) `
         -Hidden
-    $parameters = @{
-        TaskName = $TaskName
-        Action = $taskAction
-        Principal = $principal
-        Settings = $settings
-        Description = "Always-on-top local CC Switch usage widget. Separate from CCSwitchUsageDashboard."
-        Force = $true
+    Register-ScheduledTask `
+        -TaskName $TaskName `
+        -Action $taskAction `
+        -Principal $principal `
+        -Settings $settings `
+        -Description "Always-on-top local CC Switch usage widget. Separate from CCSwitchUsageDashboard." `
+        -Force | Out-Null
+    Write-ManagerLog "widget_task_registered entry=$WidgetPackagePath"
+}
+
+function Register-SupervisorTask {
+    param([switch]$StartNow)
+
+    Publish-WidgetPackage | Out-Null
+    $powerShellPath = (Get-Command powershell.exe -CommandType Application | Select-Object -First 1).Source
+    $arguments = (
+        '-NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass ' +
+        "-File `"$SupervisorPackagePath`" -TaskHost"
+    )
+    $taskAction = New-ScheduledTaskAction -Execute $powerShellPath -Argument $arguments
+    $identity = [System.Security.Principal.WindowsIdentity]::GetCurrent().Name
+    $principal = New-ScheduledTaskPrincipal `
+        -UserId $identity `
+        -LogonType Interactive `
+        -RunLevel Limited
+    $settings = New-ScheduledTaskSettingsSet `
+        -AllowStartIfOnBatteries `
+        -DontStopIfGoingOnBatteries `
+        -StartWhenAvailable `
+        -MultipleInstances IgnoreNew `
+        -ExecutionTimeLimit ([TimeSpan]::Zero) `
+        -Hidden
+    $trigger = New-ScheduledTaskTrigger -AtLogOn -User $identity
+    Register-ScheduledTask `
+        -TaskName $SupervisorTaskName `
+        -Action $taskAction `
+        -Trigger $trigger `
+        -Principal $principal `
+        -Settings $settings `
+        -Description "Hidden per-user CC Switch desktop lifecycle supervisor." `
+        -Force | Out-Null
+    Write-ManagerLog "supervisor_task_registered entry=$SupervisorPackagePath"
+    if ($StartNow) {
+        Start-SupervisorTask | Out-Null
     }
-    if ($Autostart) {
-        $parameters["Trigger"] = New-ScheduledTaskTrigger -AtLogOn -User $identity
+}
+
+function Start-SupervisorTask {
+    $task = Get-ScheduledTask -TaskName $SupervisorTaskName -ErrorAction SilentlyContinue
+    if (-not $task) {
+        throw "Supervisor task $SupervisorTaskName is not installed."
     }
-    Register-ScheduledTask @parameters | Out-Null
-    Write-ManagerLog "task_registered autostart=$Autostart entry=$WidgetPackagePath"
+    $processes = @(Get-SupervisorProcessList)
+    if ($task.State -eq "Running" -and $processes.Count -eq 1) {
+        return
+    }
+    if ($task.State -eq "Running" -and $processes.Count -eq 0) {
+        Stop-ScheduledTask -TaskName $SupervisorTaskName -ErrorAction SilentlyContinue
+        Start-Sleep -Milliseconds 250
+    }
+    Write-ManagerLog "supervisor_start_requested"
+    Start-ScheduledTask -TaskName $SupervisorTaskName
+    for ($attempt = 0; $attempt -lt 40; $attempt++) {
+        Start-Sleep -Milliseconds 250
+        $currentTask = Get-ScheduledTask -TaskName $SupervisorTaskName -ErrorAction SilentlyContinue
+        $currentProcesses = @(Get-SupervisorProcessList)
+        if ($currentTask -and $currentTask.State -eq "Running" -and $currentProcesses.Count -eq 1) {
+            return
+        }
+    }
+    throw "The lifecycle supervisor did not start as a single process."
+}
+
+function Stop-SupervisorTask {
+    $task = Get-ScheduledTask -TaskName $SupervisorTaskName -ErrorAction SilentlyContinue
+    if ($task -and $task.State -eq "Running") {
+        Write-ManagerLog "supervisor_stop_requested"
+        Stop-ScheduledTask -TaskName $SupervisorTaskName -ErrorAction SilentlyContinue
+    }
+    for ($attempt = 0; $attempt -lt 20; $attempt++) {
+        Start-Sleep -Milliseconds 250
+        if (-not (Get-SupervisorProcess)) {
+            return
+        }
+    }
+    foreach ($process in @(Get-SupervisorProcessList)) {
+        Stop-Process -Id ([int]$process.ProcessId) -Force -ErrorAction SilentlyContinue
+    }
 }
 
 function Start-WidgetTask {
     $task = Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
     if (-not $task) {
         throw "Task $TaskName is not installed. Run: widget-task.bat install"
+    }
+    Start-SupervisorTask
+    $lifecycleSettings = Get-LifecycleSettingsState
+    $targetProcesses = @(Get-TargetProcesses -ProcessName $lifecycleSettings.ProcessName)
+    if ($lifecycleSettings.AutoFollow -and $targetProcesses.Count -eq 0) {
+        $waitingStatus = Get-WidgetStatus
+        Write-WidgetStatus -Status $waitingStatus
+        Write-Host "Waiting for $($lifecycleSettings.ProcessName).exe before starting the widget."
+        return
     }
     $existing = Get-WidgetStatus
     if ($existing.status -eq "running-task-managed") {
@@ -489,6 +822,11 @@ function Start-WidgetTask {
 }
 
 function Stop-WidgetTask {
+    param([switch]$KeepSupervisor)
+
+    if (-not $KeepSupervisor) {
+        Stop-SupervisorTask
+    }
     $task = Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
     if (-not $task) {
         Write-Host "Widget task is not installed."
@@ -521,18 +859,30 @@ function Stop-WidgetTask {
 
 function Uninstall-WidgetTask {
     $task = Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
-    if ($task) {
+    $supervisorTask = Get-ScheduledTask -TaskName $SupervisorTaskName -ErrorAction SilentlyContinue
+    if ($task -or $supervisorTask) {
         try {
             Stop-WidgetTask | Out-Null
         } catch {
-            if ($task.State -eq "Running") {
+            if ($task -and $task.State -eq "Running") {
                 Stop-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
             }
+            if ($supervisorTask -and $supervisorTask.State -eq "Running") {
+                Stop-ScheduledTask -TaskName $SupervisorTaskName -ErrorAction SilentlyContinue
+            }
         }
+    }
+    if ($task) {
         Unregister-ScheduledTask -TaskName $TaskName -Confirm:$false
+    }
+    if ($supervisorTask) {
+        Unregister-ScheduledTask -TaskName $SupervisorTaskName -Confirm:$false
     }
     if (Test-Path -LiteralPath $RuntimePath) {
         Remove-Item -LiteralPath $RuntimePath -Force
+    }
+    if (Test-Path -LiteralPath $SupervisorRuntimePath) {
+        Remove-Item -LiteralPath $SupervisorRuntimePath -Force
     }
     Write-ManagerLog "task_uninstalled remove_data=$RemoveData"
     if ($RemoveData) {
@@ -547,16 +897,140 @@ function Uninstall-WidgetTask {
             Remove-Item -LiteralPath $resolvedStateRoot -Recurse -Force
         }
     }
-    Write-Host "Uninstalled task: $TaskName"
+    Write-Host "Uninstalled tasks: $TaskName, $SupervisorTaskName"
     if (-not $RemoveData) {
         Write-Host "Settings, package, and logs were kept at: $StateRoot"
     }
 }
 
+function Install-WidgetLifecycle {
+    $settings = Read-LifecycleSettings -Path $LifecycleSettingsPath
+    if (-not [string]::IsNullOrWhiteSpace($LifecycleProcessName)) {
+        $settings.ProcessName = Normalize-LifecycleProcessName `
+            -ProcessName $LifecycleProcessName
+    }
+    Save-LifecycleSettingsState -Settings $settings
+
+    Register-WidgetTask
+    Register-SupervisorTask -StartNow
+
+    $targetProcesses = @(Get-TargetProcesses -ProcessName $settings.ProcessName)
+    if ($settings.AutoFollow -and $targetProcesses.Count -gt 0) {
+        Start-WidgetTask | Out-Null
+    }
+    $status = Get-WidgetStatus
+    Write-WidgetStatus -Status $status
+}
+
+function Set-WidgetAutoFollow {
+    param([bool]$Enabled)
+
+    $settings = Read-LifecycleSettings -Path $LifecycleSettingsPath
+    if (-not [string]::IsNullOrWhiteSpace($LifecycleProcessName)) {
+        $settings.ProcessName = Normalize-LifecycleProcessName `
+            -ProcessName $LifecycleProcessName
+    }
+    $settings.AutoFollow = $Enabled
+    Save-LifecycleSettingsState -Settings $settings
+
+    $widgetTask = Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
+    $supervisorTask = Get-ScheduledTask -TaskName $SupervisorTaskName -ErrorAction SilentlyContinue
+    if (-not $widgetTask -or -not $supervisorTask) {
+        if (-not $Enabled) {
+            throw "Widget lifecycle tasks are not installed."
+        }
+        Register-WidgetTask
+        Register-SupervisorTask
+    }
+
+    if ($Enabled) {
+        Start-SupervisorTask
+        $targetProcesses = @(Get-TargetProcesses -ProcessName $settings.ProcessName)
+        if ($targetProcesses.Count -gt 0) {
+            Start-WidgetTask | Out-Null
+        }
+    } else {
+        Stop-WidgetTask -KeepSupervisor | Out-Null
+        Start-SupervisorTask
+    }
+
+    $state = if ($Enabled) { "enabled" } else { "disabled" }
+    $status = Get-WidgetStatus
+    Write-ManagerLog "auto_follow_$state process=$($settings.ProcessName)"
+    Write-WidgetStatus -Status $status
+}
+
+function Write-LifecycleStatus {
+    $lifecycle = Get-SupervisorStatus
+    if ($Json) {
+        $payload = [ordered]@{
+            status = [string]$lifecycle.status
+            taskName = [string]$lifecycle.taskName
+            task = if ($lifecycle.task) {
+                [ordered]@{
+                    installed = [bool]$lifecycle.task.installed
+                    state = [string]$lifecycle.task.state
+                    lastRunTime = if ($lifecycle.task.lastRunTime) {
+                        $lifecycle.task.lastRunTime.ToString("o")
+                    } else {
+                        $null
+                    }
+                    lastTaskResult = $lifecycle.task.lastTaskResult
+                    nextRunTime = if ($lifecycle.task.nextRunTime) {
+                        $lifecycle.task.nextRunTime.ToString("o")
+                    } else {
+                        $null
+                    }
+                    automaticTrigger = [bool]$lifecycle.task.automaticTrigger
+                }
+            } else {
+                $null
+            }
+            process = if ($lifecycle.process) {
+                [ordered]@{
+                    processId = [int]$lifecycle.process.processId
+                    parentProcessId = [int]$lifecycle.process.parentProcessId
+                    name = [string]$lifecycle.process.name
+                    commandLine = [string]$lifecycle.process.commandLine
+                }
+            } else {
+                $null
+            }
+            processLineage = @($lifecycle.processLineage)
+            managedByTaskScheduler = [bool]$lifecycle.managedByTaskScheduler
+            taskSchedulerAncestor = [bool]$lifecycle.taskSchedulerAncestor
+            autoFollow = [bool]$lifecycle.settings.AutoFollow
+            processName = [string]$lifecycle.targetProcessName
+            targetProcesses = @($lifecycle.targetProcesses)
+            widgetProcessCount = [int]$lifecycle.widgetProcessCount
+            widgetTaskRunning = [bool]$lifecycle.widgetTaskRunning
+            followState = [string]$lifecycle.followState
+            recommendedAction = [string]$lifecycle.recommendedAction
+            runtime = $lifecycle.runtime
+        }
+        $payload | ConvertTo-Json -Depth 8
+        return
+    }
+    Write-Host "CC Switch widget lifecycle"
+    Write-Host "Supervisor status: $($lifecycle.status)"
+    Write-Host "Supervisor task: $($lifecycle.taskName)"
+    Write-Host "Auto-follow: $($lifecycle.settings.AutoFollow)"
+    Write-Host "Target process: $($lifecycle.targetProcessName)"
+    Write-Host "Target processes: $($lifecycle.targetProcesses.Count)"
+    Write-Host "Widget processes: $($lifecycle.widgetProcessCount)"
+    Write-Host "Widget task running: $($lifecycle.widgetTaskRunning)"
+    Write-Host "Follow state: $($lifecycle.followState)"
+    Write-Host "Recommended action: $($lifecycle.recommendedAction)"
+}
+
 function Invoke-WidgetValidation {
     Assert-PowerShellSyntax -Path $WidgetSourcePath
     Assert-PowerShellSyntax -Path $CommonSourcePath
+    Assert-PowerShellSyntax -Path $LifecycleCommonSourcePath
+    Assert-PowerShellSyntax -Path $SupervisorSourcePath
     $task = Get-WidgetTaskSnapshot
+    $supervisorTask = Get-SupervisorTaskSnapshot
+    $lifecycle = Get-LifecycleSettingsState
     $result = [ordered]@{
         valid = $true
         taskName = $TaskName
@@ -564,6 +1038,8 @@ function Invoke-WidgetValidation {
         sourceRoot = $SourceRoot
         packageRoot = $PackageRoot
         widgetSource = $WidgetSourcePath
+        supervisorSource = $SupervisorSourcePath
+        lifecycleCommonSource = $LifecycleCommonSourcePath
         dashboardManager = $DashboardManagerPath
         dashboardManagerExists = (Test-Path -LiteralPath $DashboardManagerPath)
         scheduledTaskCmdlets = [bool](
@@ -575,6 +1051,17 @@ function Invoke-WidgetValidation {
         autonomousDashboardTask = "CCSwitchUsageDashboard"
         taskInstalled = [bool]$task
         taskState = if ($task) { $task.state } else { $null }
+        supervisorTaskName = $SupervisorTaskName
+        supervisorTaskInstalled = [bool]$supervisorTask
+        supervisorTaskState = if ($supervisorTask) { $supervisorTask.state } else { $null }
+        supervisorLogonTrigger = if ($supervisorTask) { $supervisorTask.automaticTrigger } else { $false }
+        autoFollow = [bool]$lifecycle.AutoFollow
+        lifecycleProcessName = [string]$lifecycle.ProcessName
+        lifecycleCommands = @(
+            "enable-autofollow",
+            "disable-autofollow",
+            "lifecycle-status"
+        )
     }
     if ($Json) {
         $result | ConvertTo-Json -Depth 4
@@ -586,12 +1073,7 @@ function Invoke-WidgetValidation {
 function Set-WidgetTaskAutostart {
     param([bool]$Enabled)
 
-    if (-not (Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue)) {
-        throw "Task $TaskName is not installed. Run: widget-task.bat install"
-    }
-    Register-WidgetTask -Autostart $Enabled
-    $state = if ($Enabled) { "enabled" } else { "disabled" }
-    Write-Host "Widget login autostart $state."
+    Set-WidgetAutoFollow -Enabled $Enabled
 }
 
 Add-Type -TypeDefinition @"
@@ -625,16 +1107,21 @@ namespace CcsWidgetManagerNative {
 
 try {
     switch ($Action) {
-        "install" {
-            Register-WidgetTask -Autostart $false
-            Write-Host "Installed task: $TaskName (no login trigger)"
-            Write-Host "Run: widget-task.bat start"
-        }
+        "install" { Install-WidgetLifecycle }
         "start" { Start-WidgetTask }
         "status" {
             $status = Get-WidgetStatus
             Write-WidgetStatus -Status $status
-            if ($status.status -ne "running-task-managed") {
+            $lifecycleHealthy = [bool](
+                $status.lifecycle -and
+                $status.lifecycle.status -eq "running-task-managed" -and
+                (
+                    $status.lifecycle.followState -eq "following" -or
+                    $status.lifecycle.followState -eq "waiting-for-cc-switch" -or
+                    $status.lifecycle.followState -eq "disabled"
+                )
+            )
+            if ($status.status -ne "running-task-managed" -and -not $lifecycleHealthy) {
                 exit 1
             }
             exit 0
@@ -648,12 +1135,26 @@ try {
             } else {
                 Write-Host "Published widget: $($published.packageRoot)"
                 Write-Host "Entry point: $($published.entryPoint)"
+                Write-Host "Supervisor: $($published.supervisorEntryPoint)"
                 Write-Host "Dashboard manager: $($published.dashboardManagerPath)"
             }
         }
         "validate" { Invoke-WidgetValidation }
-        "enable-autostart" { Set-WidgetTaskAutostart -Enabled $true }
-        "disable-autostart" { Set-WidgetTaskAutostart -Enabled $false }
+        "enable-autostart" { Set-WidgetAutoFollow -Enabled $true }
+        "disable-autostart" { Set-WidgetAutoFollow -Enabled $false }
+        "enable-autofollow" { Set-WidgetAutoFollow -Enabled $true }
+        "disable-autofollow" { Set-WidgetAutoFollow -Enabled $false }
+        "lifecycle-status" {
+            $lifecycle = Get-SupervisorStatus
+            Write-LifecycleStatus
+            if (
+                $lifecycle.status -ne "running-task-managed" -or
+                $lifecycle.followState -eq "supervisor-unavailable"
+            ) {
+                exit 1
+            }
+            exit 0
+        }
     }
 } catch {
     Write-ManagerLog "action_failed action=$Action error=$($_.Exception.Message)"

@@ -3,6 +3,7 @@ $ErrorActionPreference = "Stop"
 
 $root = Split-Path -Parent $PSScriptRoot
 . (Join-Path $root "widget\widget-common.ps1")
+. (Join-Path $root "widget\lifecycle-common.ps1")
 
 $script:Passed = New-Object System.Collections.Generic.List[string]
 $script:Failed = New-Object System.Collections.Generic.List[string]
@@ -61,6 +62,73 @@ try {
     Assert-WidgetEqual (Format-WidgetMoney -Value 23.48) "23.48" "CNY money"
     Complete-WidgetTest
 
+    Start-WidgetTest "normalizes CC Switch lifecycle process names"
+    $defaultLifecycle = Get-DefaultLifecycleSettings
+    Assert-WidgetEqual $defaultLifecycle.AutoFollow $true "auto-follow default"
+    Assert-WidgetEqual $defaultLifecycle.ProcessName "cc-switch" "default process"
+    Assert-WidgetEqual `
+        (Normalize-LifecycleProcessName -ProcessName "CC-Switch.EXE") `
+        "cc-switch" `
+        "executable normalization"
+    Assert-WidgetTrue `
+        (Test-LifecycleProcessName -ActualName "cc-switch" -ExpectedName "cc-switch.exe") `
+        "exact process-name match"
+    Complete-WidgetTest
+
+    Start-WidgetTest "derives supervisor transitions from process state"
+    Assert-WidgetEqual `
+        (Get-LifecycleAction -AutoFollow $false -SupervisorRunning $true -TargetRunning $true -WidgetProcessCount 0 -WidgetTaskRunning $false) `
+        "idle" `
+        "disabled transition"
+    Assert-WidgetEqual `
+        (Get-LifecycleAction -AutoFollow $true -SupervisorRunning $true -TargetRunning $true -WidgetProcessCount 0 -WidgetTaskRunning $false) `
+        "start-widget" `
+        "target start transition"
+    Assert-WidgetEqual `
+        (Get-LifecycleAction -AutoFollow $true -SupervisorRunning $true -TargetRunning $true -WidgetProcessCount 0 -WidgetTaskRunning $true) `
+        "none" `
+        "task start in progress"
+    Assert-WidgetEqual `
+        (Get-LifecycleAction -AutoFollow $true -SupervisorRunning $true -TargetRunning $true -WidgetProcessCount 1 -WidgetTaskRunning $true) `
+        "none" `
+        "single widget steady state"
+    Assert-WidgetEqual `
+        (Get-LifecycleAction -AutoFollow $true -SupervisorRunning $true -TargetRunning $true -WidgetProcessCount 2 -WidgetTaskRunning $true) `
+        "collapse-widgets" `
+        "duplicate widget transition"
+    Assert-WidgetEqual `
+        (Get-LifecycleAction -AutoFollow $true -SupervisorRunning $true -TargetRunning $false -WidgetProcessCount 1 -WidgetTaskRunning $true) `
+        "stop-widget" `
+        "target close transition"
+    Assert-WidgetEqual `
+        (Get-LifecycleAction -AutoFollow $true -SupervisorRunning $true -TargetRunning $false -WidgetProcessCount 0 -WidgetTaskRunning $false) `
+        "none" `
+        "target closed steady state"
+    Complete-WidgetTest
+
+    Start-WidgetTest "enforces a single supervisor mutex"
+    $mutexName = "Local\CCSwitchWidgetLifecycleTest-" + [guid]::NewGuid().ToString("N")
+    $firstCreated = $false
+    $secondCreated = $false
+    $firstMutex = New-Object System.Threading.Mutex(
+        $false,
+        $mutexName,
+        [ref]$firstCreated
+    )
+    $secondMutex = New-Object System.Threading.Mutex(
+        $false,
+        $mutexName,
+        [ref]$secondCreated
+    )
+    try {
+        Assert-WidgetTrue $firstCreated "first mutex owns lifecycle"
+        Assert-WidgetTrue (-not $secondCreated) "second mutex is rejected"
+    } finally {
+        $firstMutex.Dispose()
+        $secondMutex.Dispose()
+    }
+    Complete-WidgetTest
+
     Start-WidgetTest "parses authoritative API totals"
     $payload = [ordered]@{
         totals = [ordered]@{
@@ -101,8 +169,8 @@ try {
     Assert-WidgetEqual $rows.Row2 "≈ ¥23.48" "secondary row"
     Complete-WidgetTest
 
-    Start-WidgetTest "uses the compact 220 by 52 target geometry"
-    Assert-WidgetEqual $script:WidgetDefaultWidth 220 "compact width"
+    Start-WidgetTest "uses the compact 192 by 52 target geometry"
+    Assert-WidgetEqual $script:WidgetDefaultWidth 192 "compact width"
     Assert-WidgetEqual $script:WidgetDefaultHeight 52 "compact height"
     Complete-WidgetTest
 
@@ -147,9 +215,9 @@ try {
             $scale
         )
         Assert-WidgetTrue `
-            (($token.WidthIncludingTrailingWhitespace + $cache.WidthIncludingTrailingWhitespace + 11) -le 195) `
+            (($token.WidthIncludingTrailingWhitespace + $cache.WidthIncludingTrailingWhitespace + 11) -le 168) `
             "primary row fits at scale $scale"
-        Assert-WidgetTrue ($cost.WidthIncludingTrailingWhitespace -le 190) "cost row fits at scale $scale"
+        Assert-WidgetTrue ($cost.WidthIncludingTrailingWhitespace -le 163) "cost row fits at scale $scale"
     }
     Complete-WidgetTest
 
@@ -168,11 +236,11 @@ try {
 
     Start-WidgetTest "calculates hidden dock geometry on four edges"
     $area = New-WidgetRect -Left 100 -Top 50 -Width 1200 -Height 800
-    $left = Get-WidgetDockPosition -Edge left -WorkingArea $area -WindowWidth 220 -WindowHeight 52 -RevealPixels 20 -Hidden $true
-    $right = Get-WidgetDockPosition -Edge right -WorkingArea $area -WindowWidth 220 -WindowHeight 52 -RevealPixels 20 -Hidden $true
-    $top = Get-WidgetDockPosition -Edge top -WorkingArea $area -WindowWidth 220 -WindowHeight 52 -RevealPixels 20 -Hidden $true
-    $bottom = Get-WidgetDockPosition -Edge bottom -WorkingArea $area -WindowWidth 220 -WindowHeight 52 -RevealPixels 20 -Hidden $true
-    Assert-WidgetEqual $left.Left -100 "left hidden x"
+    $left = Get-WidgetDockPosition -Edge left -WorkingArea $area -WindowWidth 192 -WindowHeight 52 -RevealPixels 20 -Hidden $true
+    $right = Get-WidgetDockPosition -Edge right -WorkingArea $area -WindowWidth 192 -WindowHeight 52 -RevealPixels 20 -Hidden $true
+    $top = Get-WidgetDockPosition -Edge top -WorkingArea $area -WindowWidth 192 -WindowHeight 52 -RevealPixels 20 -Hidden $true
+    $bottom = Get-WidgetDockPosition -Edge bottom -WorkingArea $area -WindowWidth 192 -WindowHeight 52 -RevealPixels 20 -Hidden $true
+    Assert-WidgetEqual $left.Left -72 "left hidden x"
     Assert-WidgetEqual $left.Top 50 "left hidden y"
     Assert-WidgetEqual $right.Left 1280 "right hidden x"
     Assert-WidgetEqual $right.Top 50 "right hidden y"
@@ -183,31 +251,31 @@ try {
     Complete-WidgetTest
 
     Start-WidgetTest "keeps a reveal target on all four hidden edges"
-    $hiddenRect = New-WidgetRect -Left -100 -Top 50 -Width 220 -Height 52
+    $hiddenRect = New-WidgetRect -Left -72 -Top 50 -Width 192 -Height 52
     $leftHit = Get-WidgetRevealHitArea -Edge left -WorkingArea $area -WindowRect $hiddenRect
     Assert-WidgetEqual $leftHit.Left 100 "left reveal x"
     Assert-WidgetEqual $leftHit.Width 20 "left reveal width"
 
-    $hiddenRect = New-WidgetRect -Left 1280 -Top 50 -Width 220 -Height 52
+    $hiddenRect = New-WidgetRect -Left 1280 -Top 50 -Width 192 -Height 52
     $rightHit = Get-WidgetRevealHitArea -Edge right -WorkingArea $area -WindowRect $hiddenRect
     Assert-WidgetEqual $rightHit.Left 1280 "right reveal x"
     Assert-WidgetEqual $rightHit.Width 20 "right reveal width"
 
-    $hiddenRect = New-WidgetRect -Left 500 -Top 18 -Width 220 -Height 52
+    $hiddenRect = New-WidgetRect -Left 500 -Top 18 -Width 192 -Height 52
     $topHit = Get-WidgetRevealHitArea -Edge top -WorkingArea $area -WindowRect $hiddenRect
     Assert-WidgetEqual $topHit.Top 50 "top reveal y"
     Assert-WidgetEqual $topHit.Height 20 "top reveal height"
 
-    $hiddenRect = New-WidgetRect -Left 500 -Top 830 -Width 220 -Height 52
+    $hiddenRect = New-WidgetRect -Left 500 -Top 830 -Width 192 -Height 52
     $bottomHit = Get-WidgetRevealHitArea -Edge bottom -WorkingArea $area -WindowRect $hiddenRect
     Assert-WidgetEqual $bottomHit.Top 830 "bottom reveal y"
     Assert-WidgetEqual $bottomHit.Height 20 "bottom reveal height"
     Complete-WidgetTest
 
     Start-WidgetTest "detects nearest edge and ignores distant drags"
-    $nearLeft = New-WidgetRect -Left 112 -Top 300 -Width 220 -Height 52
-    $nearTop = New-WidgetRect -Left 500 -Top 62 -Width 220 -Height 52
-    $floating = New-WidgetRect -Left 500 -Top 360 -Width 220 -Height 52
+    $nearLeft = New-WidgetRect -Left 112 -Top 300 -Width 192 -Height 52
+    $nearTop = New-WidgetRect -Left 500 -Top 62 -Width 192 -Height 52
+    $floating = New-WidgetRect -Left 500 -Top 360 -Width 192 -Height 52
     Assert-WidgetEqual (Get-WidgetNearestEdge -Rect $nearLeft -WorkingArea $area -Threshold 42) "left" "near left"
     Assert-WidgetEqual (Get-WidgetNearestEdge -Rect $nearTop -WorkingArea $area -Threshold 42) "top" "near top"
     Assert-WidgetEqual (Get-WidgetNearestEdge -Rect $floating -WorkingArea $area -Threshold 42) "none" "floating"
@@ -215,7 +283,7 @@ try {
     Complete-WidgetTest
 
     Start-WidgetTest "snaps release points on all four working-area edges"
-    $centerRect = New-WidgetRect -Left 500 -Top 360 -Width 220 -Height 52
+    $centerRect = New-WidgetRect -Left 500 -Top 360 -Width 192 -Height 52
     $edgePoints = [ordered]@{
         left = [pscustomobject]@{ X = 104; Y = 400 }
         right = [pscustomobject]@{ X = 1296; Y = 400 }
@@ -263,7 +331,7 @@ try {
     Complete-WidgetTest
 
     Start-WidgetTest "uses rectangle edge when release point is central"
-    $rectAtLeft = New-WidgetRect -Left 112 -Top 360 -Width 220 -Height 52
+    $rectAtLeft = New-WidgetRect -Left 112 -Top 360 -Width 192 -Height 52
     $rectFallback = Resolve-WidgetDockEdge `
         -Rect $rectAtLeft `
         -WorkingArea $area `
@@ -292,6 +360,19 @@ try {
     Assert-WidgetEqual $loaded.Left 12 "left persists"
     Assert-WidgetEqual $loaded.Top 240 "top persists"
     Assert-WidgetEqual $loaded.ScreenDeviceName "\\.\DISPLAY2" "screen identity persists"
+    Complete-WidgetTest
+
+    Start-WidgetTest "persists lifecycle auto-follow settings"
+    $lifecyclePath = Join-Path $script:TempDirectory "lifecycle.json"
+    $lifecycleSettings = [pscustomobject][ordered]@{
+        Version = 1
+        AutoFollow = $false
+        ProcessName = "CC-Switch-Test.EXE"
+    }
+    Write-LifecycleSettings -Path $lifecyclePath -Settings $lifecycleSettings
+    $loadedLifecycle = Read-LifecycleSettings -Path $lifecyclePath
+    Assert-WidgetEqual $loadedLifecycle.AutoFollow $false "auto-follow persists"
+    Assert-WidgetEqual $loadedLifecycle.ProcessName "cc-switch-test" "process name persists"
     Complete-WidgetTest
 
     Start-WidgetTest "recovers from corrupt settings"
@@ -339,9 +420,9 @@ try {
         ScreenDeviceName = "\\.\MISSING"
         ScreenBounds = "9000,5000,1,1"
     }
-    $placement = Resolve-WidgetPlacement -Settings $offScreenSettings -Screens $screens -WindowWidth 220 -WindowHeight 52
+    $placement = Resolve-WidgetPlacement -Settings $offScreenSettings -Screens $screens -WindowWidth 192 -WindowHeight 52
     Assert-WidgetEqual $placement.Settings.ScreenDeviceName "\\.\DISPLAY1" "fallback to primary"
-    Assert-WidgetTrue ($placement.Left -ge 0 -and ($placement.Left + 220) -le 1920) "x remains accessible"
+    Assert-WidgetTrue ($placement.Left -ge 0 -and ($placement.Left + 192) -le 1920) "x remains accessible"
     Assert-WidgetTrue ($placement.Top -ge 0 -and ($placement.Top + 52) -le 1152) "y remains accessible"
     Complete-WidgetTest
 
@@ -358,11 +439,11 @@ try {
     $secondaryPlacement = Resolve-WidgetPlacement `
         -Settings $secondarySettings `
         -Screens $screens `
-        -WindowWidth 220 `
+        -WindowWidth 192 `
         -WindowHeight 52 `
         -Hidden $true
     Assert-WidgetEqual $secondaryPlacement.Settings.ScreenDeviceName "\\.\DISPLAY2" "secondary screen selected"
-    Assert-WidgetEqual $secondaryPlacement.Left 1720 "secondary left hidden x"
+    Assert-WidgetEqual $secondaryPlacement.Left 1748 "secondary left hidden x"
     Assert-WidgetEqual $secondaryPlacement.Top 400 "secondary top preserved"
     Complete-WidgetTest
 
