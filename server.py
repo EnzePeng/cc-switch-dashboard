@@ -1,0 +1,814 @@
+from __future__ import annotations
+
+import argparse
+import ipaddress
+import json
+import os
+import re
+import socket
+import sqlite3
+import sys
+import traceback
+from datetime import date, datetime, time, timedelta, timezone
+from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
+from http import HTTPStatus
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
+from urllib.parse import parse_qs, quote, urlparse
+
+
+for _stream in (sys.stdout, sys.stderr):
+    if hasattr(_stream, "reconfigure"):
+        _stream.reconfigure(encoding="utf-8", errors="replace")
+
+
+APP_NAME = "CC Switch 用量仪表盘"
+APP_VERSION = "1.0.0"
+SERVER_VERSION = f"CCSwitchDashboard/{APP_VERSION}"
+TIMEZONE_NAME = "Asia/Shanghai"
+SHANGHAI_TZ = timezone(timedelta(hours=8), name="Asia/Shanghai")
+DEFAULT_HOST = "0.0.0.0"
+DEFAULT_PORT = 8787
+DEFAULT_DB_PATH = Path.home() / ".cc-switch" / "cc-switch.db"
+DEFAULT_RATE = Decimal("7.20")
+MIN_RATE = Decimal("0.0001")
+MAX_RATE = Decimal("1000")
+MAX_RANGE_DAYS = 366
+MIN_SUPPORTED_DATE = date(1970, 1, 1)
+DATE_PATTERN = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+FRONTEND_DIR = Path(__file__).resolve().parent / "frontend"
+
+STATIC_FILES = {
+    "/": ("index.html", "text/html; charset=utf-8"),
+    "/index.html": ("index.html", "text/html; charset=utf-8"),
+    "/styles.css": ("styles.css", "text/css; charset=utf-8"),
+    "/app.js": ("app.js", "text/javascript; charset=utf-8"),
+    "/favicon.svg": ("favicon.svg", "image/svg+xml"),
+}
+
+SECURITY_HEADERS = {
+    "Content-Security-Policy": (
+        "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; "
+        "img-src 'self' data:; connect-src 'self'; object-src 'none'; "
+        "base-uri 'none'; frame-ancestors 'none'; form-action 'self'"
+    ),
+    "X-Content-Type-Options": "nosniff",
+    "X-Frame-Options": "DENY",
+    "Referrer-Policy": "no-referrer",
+    "Permissions-Policy": "camera=(), microphone=(), geolocation=()",
+    "Cross-Origin-Resource-Policy": "same-origin",
+}
+
+
+class ApiValidationError(ValueError):
+    def __init__(self, code: str, message: str, status: int = 400) -> None:
+        super().__init__(message)
+        self.code = code
+        self.message = message
+        self.status = status
+
+
+def utc_now() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+def iso_utc(value: datetime) -> str:
+    return value.astimezone(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
+
+
+def iso_shanghai(value: datetime) -> str:
+    return value.astimezone(SHANGHAI_TZ).isoformat(timespec="seconds")
+
+
+def today_shanghai(now: Optional[datetime] = None) -> date:
+    current = now or utc_now()
+    if current.tzinfo is None:
+        current = current.replace(tzinfo=timezone.utc)
+    return current.astimezone(SHANGHAI_TZ).date()
+
+
+def parse_date_value(value: str, field_label: str) -> date:
+    if not DATE_PATTERN.fullmatch(value):
+        raise ApiValidationError(
+            "invalid_date",
+            f"{field_label}必须使用 YYYY-MM-DD 格式。",
+        )
+    try:
+        return date.fromisoformat(value)
+    except ValueError as exc:
+        raise ApiValidationError(
+            "invalid_date",
+            f"{field_label}不是有效日期。",
+        ) from exc
+
+
+def validate_date_range(
+    start_text: str,
+    end_text: str,
+    now: Optional[datetime] = None,
+) -> Tuple[date, date]:
+    start_date = parse_date_value(start_text, "开始日期")
+    end_date = parse_date_value(end_text, "结束日期")
+    current_date = today_shanghai(now)
+
+    if start_date < MIN_SUPPORTED_DATE:
+        raise ApiValidationError(
+            "date_out_of_bounds",
+            f"开始日期不能早于 {MIN_SUPPORTED_DATE.isoformat()}。",
+        )
+    if start_date > end_date:
+        raise ApiValidationError("reversed_range", "开始日期不能晚于结束日期。")
+    if end_date > current_date:
+        raise ApiValidationError("future_end_date", "结束日期不能晚于今天。")
+
+    day_count = (end_date - start_date).days + 1
+    if day_count > MAX_RANGE_DAYS:
+        raise ApiValidationError(
+            "range_too_large",
+            f"日期范围不能超过 {MAX_RANGE_DAYS} 天。",
+        )
+    return start_date, end_date
+
+
+def parse_rate(value: Optional[str]) -> Decimal:
+    if value is None:
+        return DEFAULT_RATE
+    raw_value = value.strip()
+    if not raw_value:
+        raise ApiValidationError("invalid_rate", "汇率不能为空。")
+    try:
+        rate = Decimal(raw_value)
+    except InvalidOperation as exc:
+        raise ApiValidationError("invalid_rate", "汇率必须是有效数字。") from exc
+    if not rate.is_finite() or rate < MIN_RATE or rate > MAX_RATE:
+        raise ApiValidationError(
+            "invalid_rate",
+            f"汇率必须在 {MIN_RATE} 到 {MAX_RATE} 之间。",
+        )
+    return rate
+
+
+def _single_query_value(
+    params: Mapping[str, Sequence[str]],
+    name: str,
+    label: str,
+    required: bool = True,
+) -> Optional[str]:
+    values = params.get(name)
+    if not values:
+        if required:
+            raise ApiValidationError("missing_parameter", f"缺少参数 {name}（{label}）。")
+        return None
+    if len(values) != 1:
+        raise ApiValidationError("duplicate_parameter", f"参数 {name} 只能提供一次。")
+    return values[0]
+
+
+def parse_usage_query(
+    params: Mapping[str, Sequence[str]],
+    now: Optional[datetime] = None,
+) -> Tuple[date, date, Decimal]:
+    start_text = _single_query_value(params, "start", "开始日期")
+    end_text = _single_query_value(params, "end", "结束日期")
+    rate_text = _single_query_value(params, "rate", "美元兑人民币汇率", required=False)
+    start_date, end_date = validate_date_range(start_text or "", end_text or "", now)
+    return start_date, end_date, parse_rate(rate_text)
+
+
+def date_epochs(start_date: date, end_date: date) -> Tuple[int, int]:
+    start_at = datetime.combine(start_date, time.min, tzinfo=SHANGHAI_TZ)
+    end_exclusive = datetime.combine(end_date + timedelta(days=1), time.min, tzinfo=SHANGHAI_TZ)
+    return int(start_at.timestamp()), int(end_exclusive.timestamp())
+
+
+def epoch_to_date(epoch_seconds: int) -> date:
+    return datetime.fromtimestamp(int(epoch_seconds), tz=SHANGHAI_TZ).date()
+
+
+def epoch_to_iso(epoch_seconds: Optional[int]) -> Optional[str]:
+    if epoch_seconds is None:
+        return None
+    return iso_shanghai(datetime.fromtimestamp(int(epoch_seconds), tz=timezone.utc))
+
+
+def file_modified_at(path: Path) -> Optional[str]:
+    try:
+        modified = datetime.fromtimestamp(path.stat().st_mtime, tz=timezone.utc)
+    except OSError:
+        return None
+    return iso_utc(modified)
+
+
+def connect_readonly(db_path: Path) -> sqlite3.Connection:
+    path = db_path.expanduser().resolve()
+    if not path.is_file():
+        raise FileNotFoundError(f"Database not found: {path}")
+    uri_path = quote(path.as_posix(), safe="/:")
+    connection = sqlite3.connect(f"file:{uri_path}?mode=ro", uri=True, timeout=5)
+    connection.row_factory = sqlite3.Row
+    connection.execute("PRAGMA query_only=ON")
+    connection.execute("PRAGMA busy_timeout=5000")
+    return connection
+
+
+def _decimal(value: Any) -> Decimal:
+    try:
+        result = Decimal(str(value if value is not None else "0"))
+    except InvalidOperation:
+        return Decimal("0")
+    return result if result.is_finite() else Decimal("0")
+
+
+def _money_float(value: Decimal) -> float:
+    return float(value.quantize(Decimal("0.00000001"), rounding=ROUND_HALF_UP))
+
+
+def _share_float(value: Decimal) -> float:
+    return float(value.quantize(Decimal("0.00000001"), rounding=ROUND_HALF_UP))
+
+
+def _success_rate(request_count: int, success_count: int) -> Optional[float]:
+    if request_count <= 0:
+        return None
+    return round(success_count / request_count, 6)
+
+
+def _bucket_from_row(row: sqlite3.Row, rate: Decimal, total_cost: Decimal) -> Dict[str, Any]:
+    request_count = int(row["request_count"] or 0)
+    success_count = int(row["success_count"] or 0)
+    input_tokens = int(row["input_tokens"] or 0)
+    output_tokens = int(row["output_tokens"] or 0)
+    cache_read_tokens = int(row["cache_read_tokens"] or 0)
+    cache_creation_tokens = int(row["cache_creation_tokens"] or 0)
+    cost_usd = _decimal(row["cost_usd"])
+    cost_cny = cost_usd * rate
+    share = cost_usd / total_cost if total_cost > 0 else Decimal("0")
+    return {
+        "request_count": request_count,
+        "success_count": success_count,
+        "failure_count": max(request_count - success_count, 0),
+        "success_rate": _success_rate(request_count, success_count),
+        "input_tokens": input_tokens,
+        "output_tokens": output_tokens,
+        "cache_read_tokens": cache_read_tokens,
+        "cache_creation_tokens": cache_creation_tokens,
+        "total_tokens": input_tokens + output_tokens,
+        "cost_usd": _money_float(cost_usd),
+        "cost_cny": _money_float(cost_cny),
+        "share": _share_float(share),
+    }
+
+
+USAGE_CTE = """
+WITH ranged AS (
+    SELECT
+        app_type,
+        model,
+        status_code,
+        created_at,
+        input_tokens,
+        output_tokens,
+        cache_read_tokens,
+        cache_creation_tokens,
+        COALESCE(CAST(total_cost_usd AS REAL), 0) AS cost_usd,
+        date(created_at, 'unixepoch', '+8 hours') AS usage_date,
+        CASE
+            WHEN input_token_semantics = 1 THEN input_tokens
+            ELSE input_tokens + cache_read_tokens + cache_creation_tokens
+        END AS normalized_input_tokens
+    FROM proxy_request_logs
+    WHERE created_at >= ? AND created_at < ?
+)
+"""
+
+
+def aggregate_usage(
+    db_path: Path,
+    start_date: date,
+    end_date: date,
+    rate: Decimal,
+    generated_at: Optional[datetime] = None,
+) -> Dict[str, Any]:
+    start_epoch, end_epoch = date_epochs(start_date, end_date)
+    connection = connect_readonly(db_path)
+    try:
+        totals_row = connection.execute(
+            USAGE_CTE
+            + """
+            SELECT
+                COUNT(*) AS request_count,
+                SUM(CASE WHEN status_code BETWEEN 200 AND 299 THEN 1 ELSE 0 END)
+                    AS success_count,
+                COALESCE(SUM(normalized_input_tokens), 0) AS input_tokens,
+                COALESCE(SUM(output_tokens), 0) AS output_tokens,
+                COALESCE(SUM(cache_read_tokens), 0) AS cache_read_tokens,
+                COALESCE(SUM(cache_creation_tokens), 0) AS cache_creation_tokens,
+                COALESCE(SUM(cost_usd), 0) AS cost_usd,
+                MAX(created_at) AS latest_request_at
+            FROM ranged
+            """,
+            (start_epoch, end_epoch),
+        ).fetchone()
+
+        total_cost = _decimal(totals_row["cost_usd"])
+        totals = _bucket_from_row(totals_row, rate, total_cost)
+        totals.pop("share", None)
+
+        model_rows = connection.execute(
+            USAGE_CTE
+            + """
+            SELECT
+                model,
+                COUNT(*) AS request_count,
+                SUM(CASE WHEN status_code BETWEEN 200 AND 299 THEN 1 ELSE 0 END)
+                    AS success_count,
+                COALESCE(SUM(normalized_input_tokens), 0) AS input_tokens,
+                COALESCE(SUM(output_tokens), 0) AS output_tokens,
+                COALESCE(SUM(cache_read_tokens), 0) AS cache_read_tokens,
+                COALESCE(SUM(cache_creation_tokens), 0) AS cache_creation_tokens,
+                COALESCE(SUM(cost_usd), 0) AS cost_usd
+            FROM ranged
+            GROUP BY model
+            ORDER BY cost_usd DESC, request_count DESC, model COLLATE NOCASE
+            """,
+            (start_epoch, end_epoch),
+        ).fetchall()
+        by_model = [
+            {"model": row["model"], **_bucket_from_row(row, rate, total_cost)}
+            for row in model_rows
+        ]
+
+        app_rows = connection.execute(
+            USAGE_CTE
+            + """
+            SELECT
+                app_type,
+                COUNT(*) AS request_count,
+                SUM(CASE WHEN status_code BETWEEN 200 AND 299 THEN 1 ELSE 0 END)
+                    AS success_count,
+                COALESCE(SUM(normalized_input_tokens), 0) AS input_tokens,
+                COALESCE(SUM(output_tokens), 0) AS output_tokens,
+                COALESCE(SUM(cache_read_tokens), 0) AS cache_read_tokens,
+                COALESCE(SUM(cache_creation_tokens), 0) AS cache_creation_tokens,
+                COALESCE(SUM(cost_usd), 0) AS cost_usd
+            FROM ranged
+            GROUP BY app_type
+            ORDER BY cost_usd DESC, request_count DESC, app_type COLLATE NOCASE
+            """,
+            (start_epoch, end_epoch),
+        ).fetchall()
+        by_app_type = [
+            {"app_type": row["app_type"], **_bucket_from_row(row, rate, total_cost)}
+            for row in app_rows
+        ]
+
+        daily_rows = connection.execute(
+            USAGE_CTE
+            + """
+            SELECT
+                usage_date,
+                COUNT(*) AS request_count,
+                SUM(CASE WHEN status_code BETWEEN 200 AND 299 THEN 1 ELSE 0 END)
+                    AS success_count,
+                COALESCE(SUM(normalized_input_tokens), 0) AS input_tokens,
+                COALESCE(SUM(output_tokens), 0) AS output_tokens,
+                COALESCE(SUM(cache_read_tokens), 0) AS cache_read_tokens,
+                COALESCE(SUM(cache_creation_tokens), 0) AS cache_creation_tokens,
+                COALESCE(SUM(cost_usd), 0) AS cost_usd
+            FROM ranged
+            GROUP BY usage_date
+            ORDER BY usage_date ASC
+            """,
+            (start_epoch, end_epoch),
+        ).fetchall()
+
+        daily_by_date = {
+            row["usage_date"]: _bucket_from_row(row, rate, total_cost)
+            for row in daily_rows
+        }
+        daily: List[Dict[str, Any]] = []
+        current_date = start_date
+        while current_date <= end_date:
+            date_text = current_date.isoformat()
+            row = daily_by_date.get(date_text)
+            if row is None:
+                row = {
+                    "request_count": 0,
+                    "success_count": 0,
+                    "failure_count": 0,
+                    "success_rate": None,
+                    "input_tokens": 0,
+                    "output_tokens": 0,
+                    "cache_read_tokens": 0,
+                    "cache_creation_tokens": 0,
+                    "total_tokens": 0,
+                    "cost_usd": 0.0,
+                    "cost_cny": 0.0,
+                    "share": 0.0,
+                }
+            row.pop("share", None)
+            daily.append({"date": date_text, **row})
+            current_date += timedelta(days=1)
+
+        now = generated_at or utc_now()
+        return {
+            "range": {
+                "start_date": start_date.isoformat(),
+                "end_date": end_date.isoformat(),
+                "days": (end_date - start_date).days + 1,
+                "timezone": TIMEZONE_NAME,
+                "start_at": iso_shanghai(
+                    datetime.combine(start_date, time.min, tzinfo=SHANGHAI_TZ)
+                ),
+                "end_exclusive": iso_shanghai(
+                    datetime.combine(
+                        end_date + timedelta(days=1),
+                        time.min,
+                        tzinfo=SHANGHAI_TZ,
+                    )
+                ),
+            },
+            "conversion": {
+                "usd_to_cny": float(rate),
+                "estimated": True,
+            },
+            "totals": totals,
+            "by_model": by_model,
+            "by_app_type": by_app_type,
+            "daily": daily,
+            "generated_at": iso_utc(now),
+            "freshness": {
+                "latest_request_at": epoch_to_iso(totals_row["latest_request_at"]),
+                "database_modified_at": file_modified_at(db_path),
+            },
+        }
+    finally:
+        connection.close()
+
+
+def database_meta(db_path: Path) -> Dict[str, Any]:
+    connection = connect_readonly(db_path)
+    try:
+        row = connection.execute(
+            """
+            SELECT MIN(created_at) AS min_created_at,
+                   MAX(created_at) AS max_created_at,
+                   COUNT(*) AS total_requests
+            FROM proxy_request_logs
+            """
+        ).fetchone()
+    finally:
+        connection.close()
+
+    min_created_at = row["min_created_at"]
+    max_created_at = row["max_created_at"]
+    available_start = epoch_to_date(min_created_at) if min_created_at is not None else None
+    available_end = epoch_to_date(max_created_at) if max_created_at is not None else None
+    return {
+        "timezone": TIMEZONE_NAME,
+        "available_range": {
+            "start_date": available_start.isoformat() if available_start else None,
+            "end_date": available_end.isoformat() if available_end else None,
+        },
+        "latest_request_at": epoch_to_iso(max_created_at),
+        "database_modified_at": file_modified_at(db_path),
+        "total_requests": int(row["total_requests"] or 0),
+        "default_rate": float(DEFAULT_RATE),
+        "generated_at": iso_utc(utc_now()),
+    }
+
+
+def health_snapshot(db_path: Path) -> Dict[str, Any]:
+    connection = connect_readonly(db_path)
+    try:
+        query_only = int(connection.execute("PRAGMA query_only").fetchone()[0])
+        connection.execute("SELECT 1 FROM proxy_request_logs LIMIT 1").fetchone()
+    finally:
+        connection.close()
+    return {
+        "status": "ok",
+        "database": "available",
+        "read_only": query_only == 1,
+        "timezone": TIMEZONE_NAME,
+        "server_time": iso_shanghai(utc_now()),
+        "database_modified_at": file_modified_at(db_path),
+        "version": APP_VERSION,
+    }
+
+
+class DashboardHTTPServer(ThreadingHTTPServer):
+    daemon_threads = True
+    # Windows permits multiple listeners when SO_REUSEADDR is enabled, which
+    # would hide a port conflict instead of reporting it.
+    allow_reuse_address = os.name != "nt"
+
+    def __init__(
+        self,
+        server_address: Tuple[str, int],
+        handler_class: type,
+        db_path: Path,
+    ) -> None:
+        self.db_path = db_path
+        super().__init__(server_address, handler_class)
+
+
+class DashboardRequestHandler(BaseHTTPRequestHandler):
+    server_version = SERVER_VERSION
+    sys_version = ""
+
+    def _send_security_headers(self) -> None:
+        for header, value in SECURITY_HEADERS.items():
+            self.send_header(header, value)
+
+    def _send_json(
+        self,
+        status: int,
+        payload: Mapping[str, Any],
+        extra_headers: Optional[Mapping[str, str]] = None,
+    ) -> None:
+        body = json.dumps(
+            payload,
+            ensure_ascii=False,
+            separators=(",", ":"),
+        ).encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        self._send_security_headers()
+        if extra_headers:
+            for header, value in extra_headers.items():
+                self.send_header(header, value)
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _send_error_json(
+        self,
+        status: int,
+        code: str,
+        message: str,
+        extra_headers: Optional[Mapping[str, str]] = None,
+    ) -> None:
+        self._send_json(
+            status,
+            {"error": {"code": code, "message": message}},
+            extra_headers=extra_headers,
+        )
+
+    def _send_static(self, filename: str, content_type: str) -> None:
+        path = (FRONTEND_DIR / filename).resolve()
+        if path.parent != FRONTEND_DIR.resolve() or not path.is_file():
+            self._send_error_json(HTTPStatus.NOT_FOUND, "not_found", "页面资源不存在。")
+            return
+        try:
+            body = path.read_bytes()
+        except OSError:
+            self._send_error_json(
+                HTTPStatus.INTERNAL_SERVER_ERROR,
+                "static_read_failed",
+                "页面资源读取失败。",
+            )
+            return
+
+        self.send_response(HTTPStatus.OK)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-cache")
+        self._send_security_headers()
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_GET(self) -> None:
+        parsed = urlparse(self.path)
+        path = parsed.path
+
+        if path == "/api/health":
+            self._handle_health()
+            return
+        if path == "/api/meta":
+            self._handle_meta()
+            return
+        if path == "/api/usage":
+            self._handle_usage(parsed.query)
+            return
+        if path.startswith("/api/"):
+            self._send_error_json(HTTPStatus.NOT_FOUND, "not_found", "接口不存在。")
+            return
+
+        static_file = STATIC_FILES.get(path)
+        if static_file:
+            self._send_static(*static_file)
+            return
+        self._send_error_json(HTTPStatus.NOT_FOUND, "not_found", "页面不存在。")
+
+    def do_POST(self) -> None:
+        self._reject_write_method()
+
+    def do_PUT(self) -> None:
+        self._reject_write_method()
+
+    def do_PATCH(self) -> None:
+        self._reject_write_method()
+
+    def do_DELETE(self) -> None:
+        self._reject_write_method()
+
+    def _reject_write_method(self) -> None:
+        self._send_error_json(
+            HTTPStatus.METHOD_NOT_ALLOWED,
+            "method_not_allowed",
+            "该服务仅提供只读 GET 接口。",
+            extra_headers={"Allow": "GET"},
+        )
+
+    def _handle_health(self) -> None:
+        try:
+            payload = health_snapshot(self.server.db_path)
+        except (FileNotFoundError, sqlite3.Error):
+            self._send_error_json(
+                HTTPStatus.SERVICE_UNAVAILABLE,
+                "database_unavailable",
+                "无法读取 CC Switch 数据库。",
+            )
+            return
+        self._send_json(HTTPStatus.OK, payload)
+
+    def _handle_meta(self) -> None:
+        try:
+            payload = database_meta(self.server.db_path)
+        except (FileNotFoundError, sqlite3.Error):
+            self._send_error_json(
+                HTTPStatus.SERVICE_UNAVAILABLE,
+                "database_unavailable",
+                "无法读取 CC Switch 数据库，请确认 CC Switch 已安装并已产生请求日志。",
+            )
+            return
+        self._send_json(HTTPStatus.OK, payload)
+
+    def _handle_usage(self, query: str) -> None:
+        try:
+            params = parse_qs(query, keep_blank_values=True)
+            start_date, end_date, rate = parse_usage_query(params)
+            payload = aggregate_usage(self.server.db_path, start_date, end_date, rate)
+        except ApiValidationError as exc:
+            self._send_error_json(exc.status, exc.code, exc.message)
+            return
+        except (FileNotFoundError, sqlite3.Error):
+            self._send_error_json(
+                HTTPStatus.SERVICE_UNAVAILABLE,
+                "database_unavailable",
+                "无法读取 CC Switch 数据库，请确认 CC Switch 已安装并已产生请求日志。",
+            )
+            return
+        except Exception:
+            traceback.print_exc()
+            self._send_error_json(
+                HTTPStatus.INTERNAL_SERVER_ERROR,
+                "internal_error",
+                "生成用量数据时发生内部错误。",
+            )
+            return
+        self._send_json(HTTPStatus.OK, payload)
+
+    def log_message(self, format: str, *args: Any) -> None:
+        print(
+            f"[{datetime.now(SHANGHAI_TZ).strftime('%Y-%m-%d %H:%M:%S')}] "
+            f"{self.address_string()} {format % args}",
+            file=sys.stderr,
+        )
+
+
+def discover_lan_addresses() -> List[str]:
+    found: List[str] = []
+    private_networks = (
+        ipaddress.ip_network("10.0.0.0/8"),
+        ipaddress.ip_network("172.16.0.0/12"),
+        ipaddress.ip_network("192.168.0.0/16"),
+    )
+
+    try:
+        _, _, addresses = socket.gethostbyname_ex(socket.gethostname())
+        found.extend(addresses)
+    except OSError:
+        pass
+
+    probe = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        probe.connect(("8.8.8.8", 80))
+        found.append(probe.getsockname()[0])
+    except OSError:
+        pass
+    finally:
+        probe.close()
+
+    unique_private: List[str] = []
+    for address in found:
+        try:
+            parsed = ipaddress.ip_address(address)
+        except ValueError:
+            continue
+        if parsed.version != 4 or parsed.is_loopback or parsed.is_link_local:
+            continue
+        if not any(parsed in network for network in private_networks):
+            continue
+        text = str(parsed)
+        if text not in unique_private:
+            unique_private.append(text)
+    return unique_private
+
+
+def print_startup_urls(host: str, port: int, db_path: Path) -> None:
+    desktop_url = f"http://127.0.0.1:{port}"
+    print("")
+    print(APP_NAME)
+    print(f"数据库: {db_path}（只读）")
+    print(f"桌面访问: {desktop_url}")
+    if host in {"0.0.0.0", ""}:
+        lan_addresses = discover_lan_addresses()
+        if lan_addresses:
+            for address in lan_addresses:
+                print(f"局域网访问: http://{address}:{port}")
+        else:
+            print("局域网地址: 未检测到，请运行 ipconfig 查看本机 IPv4 地址。")
+        print("手机连接: 与电脑保持同一 Wi-Fi，并使用上面的局域网 URL。")
+    else:
+        print(f"监听地址: http://{host}:{port}")
+    print("停止服务: 按 Ctrl+C")
+    print("")
+
+
+def build_parser() -> argparse.ArgumentParser:
+    def port_value(value: str) -> int:
+        try:
+            parsed = int(value)
+        except ValueError as exc:
+            raise argparse.ArgumentTypeError("端口必须是整数") from exc
+        if not 1 <= parsed <= 65535:
+            raise argparse.ArgumentTypeError("端口必须在 1 到 65535 之间")
+        return parsed
+
+    parser = argparse.ArgumentParser(description="只读 CC Switch 用量仪表盘")
+    parser.add_argument(
+        "--host",
+        default=os.environ.get("CCS_DASHBOARD_HOST", DEFAULT_HOST),
+        help=f"监听地址，默认 {DEFAULT_HOST}",
+    )
+    parser.add_argument(
+        "--port",
+        type=port_value,
+        default=os.environ.get("CCS_DASHBOARD_PORT", str(DEFAULT_PORT)),
+        help=f"监听端口，默认 {DEFAULT_PORT}，也可设置 CCS_DASHBOARD_PORT",
+    )
+    parser.add_argument(
+        "--db",
+        default=os.environ.get("CCS_DB_PATH", str(DEFAULT_DB_PATH)),
+        help="cc-switch.db 路径",
+    )
+    return parser
+
+
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+
+    db_path = Path(args.db).expanduser().resolve()
+    if not db_path.is_file():
+        print(f"错误: 找不到数据库 {db_path}", file=sys.stderr)
+        print(
+            "请先运行 CC Switch 产生请求日志，或设置 CCS_DB_PATH 指向正确文件。",
+            file=sys.stderr,
+        )
+        return 1
+
+    try:
+        server = DashboardHTTPServer(
+            (args.host, args.port),
+            DashboardRequestHandler,
+            db_path,
+        )
+    except OSError as exc:
+        occupied = getattr(exc, "winerror", None) == 10048 or exc.errno in {48, 98, 10048}
+        if occupied:
+            print(
+                f"错误: 端口 {args.port} 已被占用。"
+                f"请关闭占用进程，或设置 CCS_DASHBOARD_PORT 改用其他端口。",
+                file=sys.stderr,
+            )
+        else:
+            print(f"错误: 无法监听 {args.host}:{args.port}: {exc}", file=sys.stderr)
+        return 1
+
+    actual_port = server.server_address[1]
+    print_startup_urls(args.host, actual_port, db_path)
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        print("\n正在停止服务...")
+    finally:
+        server.server_close()
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

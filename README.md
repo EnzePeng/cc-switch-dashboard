@@ -1,5 +1,162 @@
-# CC Switch Usage Dashboard
+# CC Switch 用量仪表盘
 
-A local, read-only LAN dashboard for usage records stored in
-`~/.cc-switch/cc-switch.db`.
+一个仅供本机与可信局域网使用的 CC Switch 用量仪表盘。它直接读取
+`~/.cc-switch/cc-switch.db`，按 Asia/Shanghai 日期展示 Token 用量、请求状态和
+估算费用，不要求复制数据库。
 
+前后端均为本地资源，无 CDN、无前端构建步骤。Windows 上只需要 Python 3.9 或更高版本。
+
+## 功能
+
+- 今天、最近 7 天、最近 30 天、本月和自定义日期范围。
+- 突出显示估算 CNY 费用，同时保留数据库中的 USD 原始估算。
+- 请求数、成功率、输入/输出/缓存读取/总 Token 指标。
+- 按估算费用排序的模型明细，以及客户端和每日趋势。
+- 可在浏览器中修改并持久化的 USD 到 CNY 汇率。
+- 移动端优先布局，无横向滚动；SVG 图表无需悬停，并适配减少动画设置。
+- 加载、空数据、参数错误和数据库连接错误状态。
+
+## 快速启动
+
+1. 确认 CC Switch 已运行并已产生请求日志。
+2. 双击 `start-dashboard.bat`，或在 PowerShell 中运行：
+
+```powershell
+python server.py
+```
+
+默认监听 `0.0.0.0:8787`。启动窗口会打印：
+
+- 桌面 URL，例如 `http://127.0.0.1:8787`
+- 一个或多个局域网 URL，例如 `http://192.168.1.20:8787`
+
+手机与电脑连接同一 Wi-Fi 后，在手机浏览器打开局域网 URL。按 `Ctrl+C` 停止服务。
+
+## 环境变量
+
+| 变量 | 默认值 | 说明 |
+| --- | --- | --- |
+| `CCS_DB_PATH` | `~/.cc-switch/cc-switch.db` | CC Switch SQLite 数据库路径 |
+| `CCS_DASHBOARD_HOST` | `0.0.0.0` | 监听地址；默认允许局域网访问 |
+| `CCS_DASHBOARD_PORT` | `8787` | HTTP 端口 |
+
+PowerShell 示例：
+
+```powershell
+$env:CCS_DASHBOARD_PORT = "8790"
+python server.py
+```
+
+端口被占用时，服务会明确退出并提示修改 `CCS_DASHBOARD_PORT`。
+
+## 局域网与防火墙
+
+Windows 首次启动时可能弹出防火墙提示。只应为“专用网络”允许 Python 访问；不要把端口暴露到
+公网，也不要在不可信 Wi-Fi 上运行。该服务不包含登录系统，设计前提是可信的本地局域网。
+
+如果手机无法访问：
+
+1. 确认手机与电脑在同一 Wi-Fi。
+2. 使用启动窗口打印的局域网 URL，而不是 `127.0.0.1`。
+3. 检查 Windows 防火墙是否允许 Python 在专用网络接收连接。
+4. 检查路由器是否启用了 AP/客户端隔离。
+
+如需仅供本机访问，可显式绑定回环地址：
+
+```powershell
+$env:CCS_DASHBOARD_HOST = "127.0.0.1"
+python server.py
+```
+
+## 数据语义
+
+- 聚合数据仅来自 `proxy_request_logs`。`usage_daily_rollups` 可能滞后，因此本服务不读取
+  该表，也不会把 rollup 与原始日志相加。
+- `created_at` 按 Unix 秒解释。每一天的边界固定使用 Asia/Shanghai（UTC+8），不依赖服务器
+  或手机操作系统的本地时区。
+- API 的 `end` 日期为包含式。内部查询边界是所选结束日期的次日 `00:00:00`（不含）。
+- 成功请求定义为 HTTP `2xx`。成功率在无请求时为 `null`。
+- `input_token_semantics = 1` 的记录中，`input_tokens` 已包含缓存 Token；其他语义下，
+  输入总量按 `input_tokens + cache_read_tokens + cache_creation_tokens` 计算。响应中的
+  `total_tokens` 始终等于规范化后的输入总量加输出 Token，避免重复计数。
+- USD 金额来自日志中的 `total_cost_usd`。CNY 金额仅是按用户汇率换算的估算值，不代表供应商
+  实际账单。默认固定汇率为 `7.20`。
+- API 最多接受连续 366 天的范围，并拒绝格式错误、1970 年以前、反向、未来结束日期和无效汇率。
+
+## 只读设计
+
+- SQLite 连接使用 URI `mode=ro`，并额外启用 `PRAGMA query_only=ON`。
+- 服务没有写入接口。`POST`、`PUT`、`PATCH` 和 `DELETE` 返回 `405`。
+- API 只返回聚合后的日期、模型、客户端和费用信息，不返回提示词、会话 ID 或原始请求负载。
+- 浏览器不会收到 SQLite 路径或服务器内部堆栈。
+
+## API
+
+所有接口来自同一源，且只支持 `GET`。
+
+### `GET /api/health`
+
+返回数据库是否可用、连接是否只读、服务器时间和版本。
+
+### `GET /api/meta`
+
+返回可用日期范围、最新请求时间、数据库修改时间、总请求数和默认汇率。
+
+### `GET /api/usage?start=YYYY-MM-DD&end=YYYY-MM-DD&rate=7.2`
+
+示例：
+
+```powershell
+Invoke-RestMethod `
+  "http://127.0.0.1:8787/api/usage?start=2026-12-27&end=2026-12-27&rate=7.2"
+```
+
+主要字段：
+
+- `range`: 包含式日期、上海时间边界和天数。
+- `conversion`: 使用的 USD 到 CNY 汇率。
+- `totals`: 请求、成功、Token 和费用汇总。
+- `by_model`: 按 USD 成本降序的模型明细。
+- `by_app_type`: 客户端汇总。
+- `daily`: 补齐范围内零数据日期的每日序列。
+- `freshness`: 当前范围内的最新请求时间与数据库修改时间。
+
+错误使用统一结构，并返回有用的 4xx 状态：
+
+```json
+{
+  "error": {
+    "code": "reversed_range",
+    "message": "开始日期不能晚于结束日期。"
+  }
+}
+```
+
+## 测试
+
+测试只使用标准库：
+
+```powershell
+python -m unittest discover -s tests -v
+```
+
+测试覆盖日期/汇率验证、上海时区边界、包含式结束日期、日期补齐、Token 语义、模型/客户端/
+每日聚合、HTTP 错误、API 健康检查和 SQLite 写入拒绝。
+
+## 验证截图
+
+- 手机 390×844 首屏：`verification/mobile-viewport.png`
+- 手机完整页面：`verification/mobile.png`
+- 桌面 1440 宽度完整页面：`verification/desktop.png`
+
+## 项目结构
+
+```text
+server.py                 HTTP 服务、验证和 SQLite 聚合
+start-dashboard.bat       Windows 一键启动
+frontend/index.html       页面结构
+frontend/styles.css       移动端优先样式
+frontend/app.js           交互、格式化和本地 SVG 图表
+tests/test_server.py      自动化测试
+verification/             手机与桌面浏览器截图
+```

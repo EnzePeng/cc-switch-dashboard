@@ -1,0 +1,297 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#f3f5f2">
+  <meta name="color-scheme" content="light">
+  <meta name="description" content="CC Switch Token 用量与费用估算仪表盘">
+  <title>CC Switch 用量仪表盘</title>
+  <link rel="icon" href="/favicon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="/styles.css">
+  <script src="/app.js" defer></script>
+</head>
+<body>
+  <div class="page-shell">
+    <header class="app-header">
+      <div class="brand-lockup">
+        <span class="brand-mark" aria-hidden="true">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8">
+            <ellipse cx="12" cy="5" rx="8" ry="3"></ellipse>
+            <path d="M4 5v6c0 1.7 3.6 3 8 3s8-1.3 8-3V5"></path>
+            <path d="M4 11v6c0 1.7 3.6 3 8 3s8-1.3 8-3v-6"></path>
+          </svg>
+        </span>
+        <div>
+          <p class="brand-kicker">CC SWITCH · LOCAL</p>
+          <h1>用量仪表盘</h1>
+        </div>
+      </div>
+      <div class="connection-pill" id="connection-pill">
+        <span class="connection-dot" aria-hidden="true"></span>
+        <span id="connection-status">正在连接</span>
+      </div>
+    </header>
+
+    <section class="period-section" aria-label="统计周期">
+      <div class="period-bar">
+        <div class="period-buttons" id="period-buttons" role="group" aria-label="选择统计周期">
+          <button class="period-button is-active" type="button" data-period="today" aria-pressed="true">今天</button>
+          <button class="period-button" type="button" data-period="7d" aria-pressed="false">7 天</button>
+          <button class="period-button" type="button" data-period="30d" aria-pressed="false">30 天</button>
+          <button class="period-button" type="button" data-period="month" aria-pressed="false">本月</button>
+          <button class="period-button" type="button" data-period="custom" aria-pressed="false">自定义</button>
+        </div>
+        <button class="icon-button refresh-button" id="refresh-button" type="button" aria-label="刷新用量数据" title="刷新用量数据">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" aria-hidden="true">
+            <path d="M20 11a8.1 8.1 0 0 0-15.5-2M4 4v5h5"></path>
+            <path d="M4 13a8.1 8.1 0 0 0 15.5 2M20 20v-5h-5"></path>
+          </svg>
+        </button>
+      </div>
+
+      <form class="custom-range" id="custom-form" hidden novalidate>
+        <label class="date-field">
+          <span>开始日期</span>
+          <input id="custom-start" name="custom-start" type="date" required>
+        </label>
+        <span class="date-arrow" aria-hidden="true">至</span>
+        <label class="date-field">
+          <span>结束日期</span>
+          <input id="custom-end" name="custom-end" type="date" required>
+        </label>
+        <button class="primary-button custom-apply" type="submit">应用日期</button>
+        <p class="field-error custom-error" id="custom-error" role="alert" hidden></p>
+      </form>
+    </section>
+
+    <main>
+      <section class="state-panel loading-panel" id="initial-loading" aria-live="polite" aria-busy="true">
+        <span class="spinner" aria-hidden="true"></span>
+        <div>
+          <h2>正在读取用量</h2>
+          <p>从本机 CC Switch 数据库中汇总请求日志。</p>
+        </div>
+      </section>
+
+      <section class="state-panel error-panel" id="initial-error" hidden role="alert">
+        <span class="state-icon error-color" aria-hidden="true">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9">
+            <circle cx="12" cy="12" r="9"></circle>
+            <path d="M12 7v6M12 17h.01"></path>
+          </svg>
+        </span>
+        <div>
+          <h2>暂时无法读取用量</h2>
+          <p id="initial-error-message">请确认本机 CC Switch 服务正常。</p>
+        </div>
+        <button class="primary-button" id="initial-retry" type="button">重新加载</button>
+      </section>
+
+      <div id="dashboard-content" hidden>
+        <section class="overview-panel" aria-labelledby="range-heading">
+          <div class="overview-heading">
+            <div class="range-title">
+              <p class="eyebrow" id="period-label">当前区间</p>
+              <h2 id="range-heading">今天</h2>
+              <div class="range-meta">
+                <span class="meta-item">
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true">
+                    <rect x="3" y="5" width="18" height="16" rx="2"></rect>
+                    <path d="M16 3v4M8 3v4M3 10h18"></path>
+                  </svg>
+                  <span id="range-dates"></span>
+                </span>
+                <span class="meta-item">
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true">
+                    <ellipse cx="12" cy="5" rx="8" ry="3"></ellipse>
+                    <path d="M4 5v6c0 1.7 3.6 3 8 3s8-1.3 8-3V5"></path>
+                    <path d="M4 11v6c0 1.7 3.6 3 8 3s8-1.3 8-3v-6"></path>
+                  </svg>
+                  <span id="freshness-text">正在读取更新时间</span>
+                </span>
+              </div>
+            </div>
+            <div class="range-state" id="range-state">Asia/Shanghai</div>
+          </div>
+
+          <div class="overview-main">
+            <div class="cost-block">
+              <p class="section-label">估算费用</p>
+              <div class="primary-cost" id="total-cny">¥—</div>
+              <p class="secondary-cost">USD 原始合计 <strong id="total-usd">$—</strong></p>
+              <p class="estimate-note">按当前汇率折算，金额仅供参考</p>
+            </div>
+
+            <div class="metric-grid" aria-label="区间关键指标">
+              <div class="metric">
+                <span class="metric-label">请求数</span>
+                <strong class="metric-value" id="metric-requests">—</strong>
+                <span class="metric-detail" id="metric-requests-detail">—</span>
+              </div>
+              <div class="metric">
+                <span class="metric-label">成功率</span>
+                <strong class="metric-value" id="metric-success">—</strong>
+                <span class="metric-detail" id="metric-success-detail">HTTP 2xx</span>
+              </div>
+              <div class="metric">
+                <span class="metric-label">输入 Token</span>
+                <strong class="metric-value" id="metric-input">—</strong>
+                <span class="metric-detail">含缓存读取</span>
+              </div>
+              <div class="metric">
+                <span class="metric-label">输出 Token</span>
+                <strong class="metric-value" id="metric-output">—</strong>
+                <span class="metric-detail" id="metric-output-detail">—</span>
+              </div>
+              <div class="metric">
+                <span class="metric-label">缓存读取</span>
+                <strong class="metric-value" id="metric-cache">—</strong>
+                <span class="metric-detail" id="metric-cache-detail">—</span>
+              </div>
+              <div class="metric metric-emphasis">
+                <span class="metric-label">总 Token</span>
+                <strong class="metric-value" id="metric-total-tokens">—</strong>
+                <span class="metric-detail" id="metric-total-detail">输入 + 输出</span>
+              </div>
+            </div>
+          </div>
+
+          <div class="overview-footer">
+            <form class="rate-form" id="rate-form" novalidate>
+              <label for="rate-input">汇率</label>
+              <span class="rate-equation">$1 = ¥</span>
+              <input id="rate-input" name="rate" type="number" inputmode="decimal" min="0.0001" max="1000" step="0.0001" aria-describedby="rate-error" required>
+              <button class="secondary-button" type="submit">应用汇率</button>
+              <p class="field-error" id="rate-error" role="alert" hidden></p>
+            </form>
+            <p class="boundary-text" id="boundary-text"></p>
+          </div>
+        </section>
+
+        <div class="inline-error" id="inline-error" hidden role="alert">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" aria-hidden="true">
+            <circle cx="12" cy="12" r="9"></circle>
+            <path d="M12 7v6M12 17h.01"></path>
+          </svg>
+          <span id="inline-error-message">刷新失败，当前显示上一次数据。</span>
+          <button class="text-button" id="inline-retry" type="button">重试</button>
+        </div>
+
+        <div class="empty-banner" id="empty-banner" hidden>
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true">
+            <path d="M4 7h16v12H4zM4 7l2-3h12l2 3"></path>
+            <path d="M9 12h6"></path>
+          </svg>
+          <span>所选时段没有请求记录。可以切换周期或调整自定义日期。</span>
+        </div>
+
+        <div class="dashboard-grid">
+          <section class="panel trend-panel" aria-labelledby="trend-heading">
+            <div class="panel-heading">
+              <div>
+                <p class="section-label">时间序列</p>
+                <h2 id="trend-heading">每日趋势</h2>
+              </div>
+              <div class="chart-legend" aria-label="图例">
+                <span><i class="legend-bar" aria-hidden="true"></i>费用 ¥</span>
+                <span><i class="legend-line" aria-hidden="true"></i>Token</span>
+              </div>
+            </div>
+            <div class="chart-wrap" id="chart-wrap">
+              <svg id="trend-chart" viewBox="0 0 720 280" role="img" aria-labelledby="trend-chart-title trend-chart-desc">
+                <title id="trend-chart-title">每日费用与 Token 趋势</title>
+                <desc id="trend-chart-desc">等待数据</desc>
+              </svg>
+            </div>
+            <details class="chart-details">
+              <summary>查看每日数据</summary>
+              <div class="daily-list" id="daily-list"></div>
+            </details>
+          </section>
+
+          <section class="panel sources-panel" aria-labelledby="sources-heading">
+            <div class="panel-heading">
+              <div>
+                <p class="section-label">客户端</p>
+                <h2 id="sources-heading">应用分布</h2>
+              </div>
+              <span class="subtle-count" id="source-count">—</span>
+            </div>
+            <div class="source-list" id="source-list"></div>
+          </section>
+        </div>
+
+        <section class="panel models-panel" aria-labelledby="models-heading">
+          <div class="panel-heading models-heading">
+            <div>
+              <p class="section-label">按估算费用排序</p>
+              <h2 id="models-heading">模型用量</h2>
+            </div>
+            <span class="subtle-count" id="model-count">—</span>
+          </div>
+          <div class="model-table-header" aria-hidden="true">
+            <span>排名 / 模型</span>
+            <span>费用与占比</span>
+            <span>请求与 Token</span>
+          </div>
+          <ol class="model-list" id="model-list"></ol>
+          <div class="empty-inline" id="models-empty" hidden>
+            <span>该时段没有模型用量</span>
+          </div>
+        </section>
+      </div>
+    </main>
+
+    <footer class="app-footer">
+      <p>数据来自 CC Switch 请求日志，全程只读。CNY 金额按设定汇率估算，不代表实际账单。</p>
+      <p id="generated-at">尚未生成</p>
+    </footer>
+  </div>
+
+  <div class="toast" id="toast" role="status" aria-live="polite" hidden></div>
+
+  <template id="source-row-template">
+    <div class="source-row">
+      <div class="source-label-row">
+        <span class="source-name"></span>
+        <span class="source-cost"></span>
+      </div>
+      <div class="share-track"><span class="share-fill"></span></div>
+      <div class="source-meta"></div>
+    </div>
+  </template>
+
+  <template id="model-row-template">
+    <li class="model-row">
+      <span class="model-rank"></span>
+      <div class="model-identity">
+        <h3 class="model-name"></h3>
+        <span class="model-share-label"></span>
+      </div>
+      <div class="model-cost-block">
+        <strong class="model-cost"></strong>
+        <span class="model-share"></span>
+      </div>
+      <div class="model-usage">
+        <span class="model-requests"></span>
+        <span class="model-tokens"></span>
+      </div>
+      <div class="model-share-track"><span></span></div>
+    </li>
+  </template>
+
+  <template id="daily-row-template">
+    <div class="daily-row">
+      <span class="daily-date"></span>
+      <span class="daily-requests"></span>
+      <span class="daily-tokens"></span>
+      <strong class="daily-cost"></strong>
+    </div>
+  </template>
+
+  <noscript>
+    <div class="noscript-message">此仪表盘需要启用 JavaScript。</div>
+  </noscript>
+</body>
+</html>

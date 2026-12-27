@@ -3,4 +3,8 @@ __pycache__/
 .pytest_cache/
 .venv/
 node_modules/
+*.log
+.DS_Store
+Thumbs.db
+.verification-tools/
 
