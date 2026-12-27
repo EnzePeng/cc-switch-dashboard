@@ -1,10 +1,10 @@
 ﻿Set-StrictMode -Version 2.0
 
 $script:WidgetInvariantCulture = [System.Globalization.CultureInfo]::InvariantCulture
-$script:WidgetDefaultWidth = 392.0
-$script:WidgetDefaultHeight = 102.0
+$script:WidgetDefaultWidth = 220.0
+$script:WidgetDefaultHeight = 52.0
 $script:WidgetRevealPixels = 20.0
-$script:WidgetDockThreshold = 42.0
+$script:WidgetDockThreshold = 40.0
 
 function New-WidgetRect {
     param(
@@ -399,6 +399,91 @@ function Get-WidgetNearestEdge {
     return $edge
 }
 
+function Get-WidgetDockThresholdPixels {
+    param(
+        [double]$Dpi = 96.0,
+        [double]$ThresholdDips = $script:WidgetDockThreshold
+    )
+
+    if ($Dpi -le 0) {
+        $Dpi = 96.0
+    }
+    return [double][math]::Round($ThresholdDips * ($Dpi / 96.0))
+}
+
+function Get-WidgetNearestEdgeFromPoint {
+    param(
+        $Point,
+        $WorkingArea,
+        [double]$Threshold,
+        [switch]$Force
+    )
+
+    $distances = [ordered]@{
+        left = [math]::Abs($Point.X - $WorkingArea.Left)
+        right = [math]::Abs($Point.X - $WorkingArea.Right)
+        top = [math]::Abs($Point.Y - $WorkingArea.Top)
+        bottom = [math]::Abs($Point.Y - $WorkingArea.Bottom)
+    }
+    $edge = "none"
+    $minimum = [double]::PositiveInfinity
+    foreach ($candidate in @("left", "right", "top", "bottom")) {
+        if ($distances[$candidate] -lt $minimum) {
+            $minimum = [double]$distances[$candidate]
+            $edge = $candidate
+        }
+    }
+    if (-not $Force -and $minimum -gt $Threshold) {
+        return "none"
+    }
+    return $edge
+}
+
+function Resolve-WidgetDockEdge {
+    param(
+        $Rect,
+        $WorkingArea,
+        $ReleasePoint,
+        [double]$Dpi = 96.0,
+        [bool]$Pinned = $false
+    )
+
+    $threshold = Get-WidgetDockThresholdPixels -Dpi $Dpi
+    if ($ReleasePoint) {
+        $pointEdge = Get-WidgetNearestEdgeFromPoint `
+            -Point $ReleasePoint `
+            -WorkingArea $WorkingArea `
+            -Threshold $threshold
+        if ($pointEdge -ne "none") {
+            return $pointEdge
+        }
+    }
+
+    $rectEdge = Get-WidgetNearestEdge `
+        -Rect $Rect `
+        -WorkingArea $WorkingArea `
+        -Threshold $threshold
+    if ($rectEdge -ne "none") {
+        return $rectEdge
+    }
+
+    if ($Pinned) {
+        if ($ReleasePoint) {
+            return Get-WidgetNearestEdgeFromPoint `
+                -Point $ReleasePoint `
+                -WorkingArea $WorkingArea `
+                -Threshold $threshold `
+                -Force
+        }
+        return Get-WidgetNearestEdge `
+            -Rect $Rect `
+            -WorkingArea $WorkingArea `
+            -Threshold $threshold `
+            -Force
+    }
+    return "none"
+}
+
 function Get-WidgetDockPosition {
     param(
         [ValidateSet("left", "right", "top", "bottom")]
@@ -445,6 +530,47 @@ function Get-WidgetDockPosition {
     return [pscustomobject][ordered]@{
         Left = [double]$left
         Top = [double]$top
+    }
+}
+
+function Get-WidgetRevealHitArea {
+    param(
+        [ValidateSet("left", "right", "top", "bottom")]
+        [string]$Edge,
+        $WorkingArea,
+        $WindowRect,
+        [double]$RevealPixels = $script:WidgetRevealPixels
+    )
+
+    switch ($Edge) {
+        "left" {
+            return New-WidgetRect `
+                -Left $WorkingArea.Left `
+                -Top $WindowRect.Top `
+                -Width $RevealPixels `
+                -Height $WindowRect.Height
+        }
+        "right" {
+            return New-WidgetRect `
+                -Left ($WorkingArea.Right - $RevealPixels) `
+                -Top $WindowRect.Top `
+                -Width $RevealPixels `
+                -Height $WindowRect.Height
+        }
+        "top" {
+            return New-WidgetRect `
+                -Left $WindowRect.Left `
+                -Top $WorkingArea.Top `
+                -Width $WindowRect.Width `
+                -Height $RevealPixels
+        }
+        "bottom" {
+            return New-WidgetRect `
+                -Left $WindowRect.Left `
+                -Top ($WorkingArea.Bottom - $RevealPixels) `
+                -Width $WindowRect.Width `
+                -Height $RevealPixels
+        }
     }
 }
 
@@ -506,6 +632,40 @@ function Select-WidgetScreen {
         return $primary[0]
     }
     return $screenList[0]
+}
+
+function Select-WidgetScreenForPoint {
+    param(
+        $Screens,
+        $Point
+    )
+
+    $screenList = @($Screens)
+    foreach ($screen in $screenList) {
+        if (
+            $Point.X -ge $screen.Bounds.Left -and
+            $Point.X -lt $screen.Bounds.Right -and
+            $Point.Y -ge $screen.Bounds.Top -and
+            $Point.Y -lt $screen.Bounds.Bottom
+        ) {
+            return $screen
+        }
+    }
+
+    $selected = $null
+    $minimum = [double]::PositiveInfinity
+    foreach ($screen in $screenList) {
+        $closestX = [math]::Min([math]::Max($Point.X, $screen.Bounds.Left), $screen.Bounds.Right)
+        $closestY = [math]::Min([math]::Max($Point.Y, $screen.Bounds.Top), $screen.Bounds.Bottom)
+        $dx = $Point.X - $closestX
+        $dy = $Point.Y - $closestY
+        $distance = ($dx * $dx) + ($dy * $dy)
+        if ($distance -lt $minimum) {
+            $minimum = $distance
+            $selected = $screen
+        }
+    }
+    return $selected
 }
 
 function Resolve-WidgetPlacement {

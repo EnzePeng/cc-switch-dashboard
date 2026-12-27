@@ -116,6 +116,7 @@ function Write-WidgetRuntime {
             updatedAt = (Get-Date).ToUniversalTime().ToString("o")
             windowHandle = if ($windowHandle -ne [IntPtr]::Zero) { $windowHandle.ToInt64() } else { $null }
             topmost = [bool]$topmost
+            dpi = if ($null -ne $script:Window) { Get-WidgetWindowDpi } else { $null }
             hidden = [bool]$script:IsHidden
             row1 = [string]$script:LastRow1
             row2 = [string]$script:LastRow2
@@ -242,6 +243,18 @@ function Get-CursorPoint {
     }
 }
 
+function Get-WidgetWindowDpi {
+    $handle = Get-WidgetWindowHandle
+    if ($handle -eq [IntPtr]::Zero) {
+        return 96.0
+    }
+    $dpi = [CcsWidgetNative.Native]::GetDpiForWindow($handle)
+    if ($dpi -le 0) {
+        return 96.0
+    }
+    return [double]$dpi
+}
+
 function Get-WidgetTickMilliseconds {
     return [long](
         ([System.Diagnostics.Stopwatch]::GetTimestamp() * 1000.0) /
@@ -340,10 +353,20 @@ function Set-WidgetTextRows {
     $script:LastRow2 = $Row2
     $script:LastConnectionState = $State
     if ($null -ne $script:Window) {
-        $primary = $script:Window.FindName("PrimaryText")
+        $token = $script:Window.FindName("TokenText")
+        $cache = $script:Window.FindName("CacheText")
         $secondary = $script:Window.FindName("SecondaryText")
-        if ($primary) {
-            $primary.Text = $Row1
+        $tokenValue = $Row1
+        $cacheValue = ""
+        if ($Row1 -match "^Token (.+?) · 缓存 (.+)$") {
+            $tokenValue = "Token $($Matches[1])"
+            $cacheValue = "缓存 $($Matches[2])"
+        }
+        if ($token) {
+            $token.Text = $tokenValue
+        }
+        if ($cache) {
+            $cache.Text = $cacheValue
         }
         if ($secondary) {
             $secondary.Text = $Row2
@@ -531,21 +554,27 @@ function Complete-WidgetDrag {
     if ($null -eq $rect) {
         return
     }
-    $centerPoint = [System.Drawing.Point]::new(
-        [int][math]::Round(($rect.Left + $rect.Right) / 2),
-        [int][math]::Round(($rect.Top + $rect.Bottom) / 2)
-    )
-    $screen = [System.Windows.Forms.Screen]::FromPoint($centerPoint)
-    $workingArea = New-WidgetRect `
-        -Left $screen.WorkingArea.Left `
-        -Top $screen.WorkingArea.Top `
-        -Width $screen.WorkingArea.Width `
-        -Height $screen.WorkingArea.Height
-    $edge = Get-WidgetNearestEdge `
+    $releasePoint = Get-CursorPoint
+    $centerPoint = [pscustomobject][ordered]@{
+        X = ($rect.Left + $rect.Right) / 2
+        Y = ($rect.Top + $rect.Bottom) / 2
+    }
+    $screens = @(Get-WidgetScreens)
+    $screen = Select-WidgetScreenForPoint -Screens $screens -Point $releasePoint
+    if ($null -eq $screen) {
+        $screen = Select-WidgetScreenForPoint -Screens $screens -Point $centerPoint
+    }
+    if ($null -eq $screen) {
+        return
+    }
+    $workingArea = $screen.WorkingArea
+    $dpi = Get-WidgetWindowDpi
+    $edge = Resolve-WidgetDockEdge `
         -Rect $rect `
         -WorkingArea $workingArea `
-        -Threshold 48 `
-        -Force:$script:Settings.Pinned
+        -ReleasePoint $releasePoint `
+        -Dpi $dpi `
+        -Pinned $script:Settings.Pinned
 
     if ($edge -ne "none") {
         $script:Settings.Edge = $edge
@@ -555,7 +584,9 @@ function Complete-WidgetDrag {
         if (-not $script:Settings.Pinned) {
             $script:HideDeadline = (Get-WidgetTickMilliseconds) + 650
         }
-        Write-WidgetLog -Level "info" -Message "docked edge=$edge pinned=$($script:Settings.Pinned)"
+        Write-WidgetLog `
+            -Level "info" `
+            -Message "docked edge=$edge pinned=$($script:Settings.Pinned) release=$($releasePoint.X),$($releasePoint.Y) dpi=$dpi work=$($workingArea.Left),$($workingArea.Top),$($workingArea.Width),$($workingArea.Height)"
         return
     }
 
@@ -575,7 +606,9 @@ function Complete-WidgetDrag {
     Save-WidgetSettings
     Update-WidgetCue
     Write-WidgetRuntime -State "visible"
-    Write-WidgetLog -Level "info" -Message "floating left=$($clamped.Left) top=$($clamped.Top)"
+    Write-WidgetLog `
+        -Level "info" `
+        -Message "floating left=$($clamped.Left) top=$($clamped.Top) release=$($releasePoint.X),$($releasePoint.Y) dpi=$dpi"
 }
 
 function Invoke-WidgetInteractionTick {
@@ -591,7 +624,20 @@ function Invoke-WidgetInteractionTick {
     $now = Get-WidgetTickMilliseconds
 
     if ($script:IsHidden) {
-        if ($inside) {
+        $revealHit = $false
+        if ($script:Settings.Edge -ne "none") {
+            $screens = @(Get-WidgetScreens)
+            $screen = Select-WidgetScreenForPoint -Screens $screens -Point $cursor
+            if ($screen) {
+                $hitArea = Get-WidgetRevealHitArea `
+                    -Edge $script:Settings.Edge `
+                    -WorkingArea $screen.WorkingArea `
+                    -WindowRect $rect `
+                    -RevealPixels $script:WidgetRevealPixels
+                $revealHit = Test-PointInsideRect -Point $cursor -Rect $hitArea
+            }
+        }
+        if ($inside -or $revealHit) {
             Show-WidgetFully
         }
         return
@@ -693,8 +739,8 @@ function Initialize-WidgetWindow {
 <Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
         Title="CC Switch Usage Widget"
-        Width="392"
-        Height="102"
+        Width="220"
+        Height="52"
         WindowStyle="None"
         ResizeMode="NoResize"
         AllowsTransparency="True"
@@ -705,68 +751,74 @@ function Initialize-WidgetWindow {
         SnapsToDevicePixels="True"
         UseLayoutRounding="True"
         FontFamily="Segoe UI, Microsoft YaHei UI"
+        TextOptions.TextFormattingMode="Display"
+        TextOptions.TextHintingMode="Fixed"
         Opacity="0">
     <Border x:Name="Surface"
-            Margin="8"
-            CornerRadius="10"
-            Background="#FEFCF7"
-            BorderBrush="#CBD5CF"
+            Margin="4"
+            CornerRadius="6"
+            Background="#172A26"
+            BorderBrush="#385750"
             BorderThickness="1"
             SnapsToDevicePixels="True">
         <Border.Effect>
-            <DropShadowEffect Color="#17211F"
-                              BlurRadius="18"
-                              ShadowDepth="3"
+            <DropShadowEffect Color="#000000"
+                              BlurRadius="10"
+                              ShadowDepth="2"
                               Direction="270"
-                              Opacity="0.24"
+                              Opacity="0.42"
                               RenderingBias="Performance" />
         </Border.Effect>
-        <Grid Margin="15,8,14,7">
+        <Grid Margin="8,2,7,2">
             <Grid.RowDefinitions>
-                <RowDefinition Height="46" />
-                <RowDefinition Height="24" />
+                <RowDefinition Height="22" />
+                <RowDefinition Height="16" />
             </Grid.RowDefinitions>
             <Grid Grid.Row="0">
                 <Grid.ColumnDefinitions>
-                    <ColumnDefinition Width="9" />
+                    <ColumnDefinition Width="4" />
                     <ColumnDefinition Width="*" />
-                    <ColumnDefinition Width="16" />
+                    <ColumnDefinition Width="Auto" />
                 </Grid.ColumnDefinitions>
-                <StackPanel Grid.Column="0"
-                            Width="4"
-                            HorizontalAlignment="Left"
-                            VerticalAlignment="Center">
-                    <Rectangle Width="3" Height="15" RadiusX="1.5" RadiusY="1.5" Fill="#A9B6B0" />
-                    <Rectangle Width="3" Height="7" Margin="0,4,0,0" RadiusX="1.5" RadiusY="1.5" Fill="#C9D2CE" />
-                </StackPanel>
-                <TextBlock x:Name="PrimaryText"
-                           Grid.Column="1"
-                           Margin="7,0,8,0"
+                <Rectangle x:Name="PinCue"
+                           Grid.Column="0"
+                           Width="2"
+                           Height="12"
+                           RadiusX="1"
+                           RadiusY="1"
+                           HorizontalAlignment="Left"
                            VerticalAlignment="Center"
-                           FontSize="20"
+                           Fill="#71B8AA"
+                           Opacity="0.34"
+                           ToolTip="自动隐藏" />
+                <TextBlock x:Name="TokenText"
+                           Grid.Column="1"
+                           Margin="1,0,0,0"
+                           VerticalAlignment="Center"
+                           FontSize="13"
                            FontWeight="SemiBold"
-                           Foreground="#17211F"
-                           Text="Token 获取中 · 缓存 —"
+                           Foreground="#F4F1E8"
+                           Text="Token 获取中"
                            TextTrimming="CharacterEllipsis"
-                           AutomationProperties.Name="今日 Token 与缓存命中率" />
-                <Viewbox Grid.Column="2"
-                         Width="12"
-                         Height="12"
-                         HorizontalAlignment="Right"
-                         VerticalAlignment="Center">
-                    <Canvas x:Name="PinCue" Width="12" Height="12">
-                        <Path Fill="#0B5F57"
-                              Data="M 4,0 L 8,0 L 8,3 L 7,4 L 7,7 L 10,10 L 2,10 L 5,7 L 5,4 L 4,3 Z" />
-                    </Canvas>
-                </Viewbox>
+                           AutomationProperties.Name="今日总 Token" />
+                <TextBlock x:Name="CacheText"
+                           Grid.Column="2"
+                           Margin="6,0,0,0"
+                           VerticalAlignment="Center"
+                           FontSize="11"
+                           FontWeight="SemiBold"
+                           Foreground="#A8CBC2"
+                           Text="缓存 —"
+                           TextTrimming="CharacterEllipsis"
+                           AutomationProperties.Name="今日缓存命中率" />
             </Grid>
             <TextBlock x:Name="SecondaryText"
                        Grid.Row="1"
-                       Margin="16,0,2,0"
+                       Margin="5,0,0,0"
                        VerticalAlignment="Center"
-                       FontSize="13"
+                       FontSize="10.5"
                        FontWeight="SemiBold"
-                       Foreground="#C56A19"
+                       Foreground="#EFAE54"
                        Text="≈ ¥— · 正在连接本地看板"
                        TextTrimming="CharacterEllipsis"
                        AutomationProperties.Name="今日估算人民币费用" />
@@ -988,6 +1040,9 @@ namespace CcsWidgetNative {
 
         [DllImport("user32.dll", SetLastError = true)]
         public static extern bool GetCursorPos(out POINT point);
+
+        [DllImport("user32.dll")]
+        public static extern uint GetDpiForWindow(IntPtr hWnd);
 
         [DllImport("user32.dll", SetLastError = true)]
         public static extern bool GetWindowRect(IntPtr hWnd, out RECT rect);

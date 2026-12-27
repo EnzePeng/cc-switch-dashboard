@@ -125,7 +125,8 @@ Get-ScheduledTask -TaskName CCSwitchUsageDashboard |
 Electron 或其他第三方运行时。发布后的入口位于
 `%LOCALAPPDATA%\CCSwitchUsageWidget\app`，并通过独立的按需计划任务
 `CCSwitchUsageWidget` 启动。它不会修改或停止已有的 `CCSwitchUsageDashboard`
-Web 服务任务。
+Web 服务任务。组件目标尺寸为 `220×52` 逻辑像素，采用深色蓝绿 HUD、暖色费用和
+紧凑的双行排版。
 
 组件表面固定为两行：
 
@@ -167,7 +168,9 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass `
 
 - 首次启动默认显示为屏幕右侧居中的浮动窗口；拖到屏幕边缘后进入停靠与自动隐藏流程。
 - 在组件任意位置按住左键拖动；拖动不会误触发双击。
-- 拖到任意屏幕工作区的左、右、上、下边缘附近会停靠，并保留沿边缘的位置。
+- 拖到任意屏幕工作区的左、右、上、下边缘附近会停靠，并保留沿边缘的位置。吸附判断
+  使用鼠标释放点、释放点所在显示器的工作区，以及按窗口 DPI 缩放后的阈值；任务栏上方
+  和跨显示器接缝也会进入对应的停靠边。
 - 未固定时，停靠后会在指针离开时自动隐藏，只留下约 20 像素的窗口边缘作为抓取区。
   指针进入抓取区后完整显示。
 - 托盘勾选“固定显示”后，组件保持完整显示并继续置顶；取消勾选恢复自动隐藏。
@@ -381,6 +384,16 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass `
   -File .\tests\widget_common_test.ps1
 ```
 
+实际拖动验证使用 Win32 鼠标输入把窗口依次拖向左、上、下、右四个工作区边缘，等待每次
+自动隐藏，并再次从边缘抓取区唤醒：
+
+```powershell
+powershell.exe -NoProfile -ExecutionPolicy Bypass `
+  -File .\tests\verify_widget_docking.ps1
+```
+
+结果写入 `verification/widget-docking-result.json`，同时刷新桌面截图。
+
 金额/Token 排序使用 Playwright 浏览器测试（Node.js 18 或更高版本）。开发依赖仅用于测试，
 不影响服务运行时：
 
@@ -404,8 +417,10 @@ npm run test:browser -- http://127.0.0.1:8787
 - 手机最近 5 分钟滚动窗口：`verification/rolling-5m-mobile.png`
 - 桌面最近 1 小时滚动窗口：`verification/rolling-1h-desktop.png`
 - 浮动组件置顶覆盖在桌面窗口上：`verification/widget-desktop-over-window.png`
+- 紧凑 HUD 近景：`verification/widget-compact-closeup.png`
 - 浮动组件自动隐藏后的完整桌面：`verification/widget-desktop-auto-hidden.png`
 - 右边缘自动隐藏抓取区特写：`verification/widget-auto-hidden-right.png`
+- 四边 Win32 拖动与自动隐藏结果：`verification/widget-docking-result.json`
 
 ## 项目结构
 
@@ -427,6 +442,7 @@ widget/widget.ps1         WPF 浮动窗口、托盘、拖动、停靠和刷新
 widget/widget-common.ps1  格式化、API 解析、设置和屏幕几何
 widget/manage-widget.ps1  独立 Scheduled Task 与本地发布管理
 tests/widget_common_test.ps1 浮动组件单元测试
+tests/verify_widget_docking.ps1 四边 Win32 拖动与截图验证
 tests/test_widget.py      Python 测试发现包装器
 verification/             手机与桌面浏览器截图
 ```

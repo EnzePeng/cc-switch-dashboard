@@ -101,6 +101,58 @@ try {
     Assert-WidgetEqual $rows.Row2 "≈ ¥23.48" "secondary row"
     Complete-WidgetTest
 
+    Start-WidgetTest "uses the compact 220 by 52 target geometry"
+    Assert-WidgetEqual $script:WidgetDefaultWidth 220 "compact width"
+    Assert-WidgetEqual $script:WidgetDefaultHeight 52 "compact height"
+    Complete-WidgetTest
+
+    Start-WidgetTest "fits tiny typography at supported DPI scales"
+    Add-Type -AssemblyName PresentationCore
+    Add-Type -AssemblyName WindowsBase
+    $culture = [System.Globalization.CultureInfo]::GetCultureInfo("zh-CN")
+    $flow = [System.Windows.FlowDirection]::LeftToRight
+    $typeface = [System.Windows.Media.Typeface]::new(
+        [System.Windows.Media.FontFamily]::new("Segoe UI, Microsoft YaHei UI"),
+        [System.Windows.FontStyles]::Normal,
+        [System.Windows.FontWeights]::SemiBold,
+        [System.Windows.FontStretches]::Normal
+    )
+    $brush = [System.Windows.Media.Brushes]::White
+    foreach ($scale in @(1.0, 1.25, 1.5, 2.0)) {
+        $token = [System.Windows.Media.FormattedText]::new(
+            "Token 123.45 亿",
+            $culture,
+            $flow,
+            $typeface,
+            13.0,
+            $brush,
+            $scale
+        )
+        $cache = [System.Windows.Media.FormattedText]::new(
+            "缓存 100%",
+            $culture,
+            $flow,
+            $typeface,
+            11.0,
+            $brush,
+            $scale
+        )
+        $cost = [System.Windows.Media.FormattedText]::new(
+            "≈ ¥123456.78 · 正在启动本地看板",
+            $culture,
+            $flow,
+            $typeface,
+            10.5,
+            $brush,
+            $scale
+        )
+        Assert-WidgetTrue `
+            (($token.WidthIncludingTrailingWhitespace + $cache.WidthIncludingTrailingWhitespace + 11) -le 195) `
+            "primary row fits at scale $scale"
+        Assert-WidgetTrue ($cost.WidthIncludingTrailingWhitespace -le 190) "cost row fits at scale $scale"
+    }
+    Complete-WidgetTest
+
     Start-WidgetTest "keeps loading, offline, and error states to two lines"
     foreach ($state in @("loading", "offline", "error")) {
         $stateRows = Get-WidgetDisplayRows -State $state
@@ -116,28 +168,108 @@ try {
 
     Start-WidgetTest "calculates hidden dock geometry on four edges"
     $area = New-WidgetRect -Left 100 -Top 50 -Width 1200 -Height 800
-    $left = Get-WidgetDockPosition -Edge left -WorkingArea $area -WindowWidth 392 -WindowHeight 102 -RevealPixels 20 -Hidden $true
-    $right = Get-WidgetDockPosition -Edge right -WorkingArea $area -WindowWidth 392 -WindowHeight 102 -RevealPixels 20 -Hidden $true
-    $top = Get-WidgetDockPosition -Edge top -WorkingArea $area -WindowWidth 392 -WindowHeight 102 -RevealPixels 20 -Hidden $true
-    $bottom = Get-WidgetDockPosition -Edge bottom -WorkingArea $area -WindowWidth 392 -WindowHeight 102 -RevealPixels 20 -Hidden $true
-    Assert-WidgetEqual $left.Left -272 "left hidden x"
+    $left = Get-WidgetDockPosition -Edge left -WorkingArea $area -WindowWidth 220 -WindowHeight 52 -RevealPixels 20 -Hidden $true
+    $right = Get-WidgetDockPosition -Edge right -WorkingArea $area -WindowWidth 220 -WindowHeight 52 -RevealPixels 20 -Hidden $true
+    $top = Get-WidgetDockPosition -Edge top -WorkingArea $area -WindowWidth 220 -WindowHeight 52 -RevealPixels 20 -Hidden $true
+    $bottom = Get-WidgetDockPosition -Edge bottom -WorkingArea $area -WindowWidth 220 -WindowHeight 52 -RevealPixels 20 -Hidden $true
+    Assert-WidgetEqual $left.Left -100 "left hidden x"
     Assert-WidgetEqual $left.Top 50 "left hidden y"
     Assert-WidgetEqual $right.Left 1280 "right hidden x"
     Assert-WidgetEqual $right.Top 50 "right hidden y"
     Assert-WidgetEqual $top.Left 100 "top hidden x"
-    Assert-WidgetEqual $top.Top -32 "top hidden y"
+    Assert-WidgetEqual $top.Top 18 "top hidden y"
     Assert-WidgetEqual $bottom.Left 100 "bottom hidden x"
     Assert-WidgetEqual $bottom.Top 830 "bottom hidden y"
     Complete-WidgetTest
 
+    Start-WidgetTest "keeps a reveal target on all four hidden edges"
+    $hiddenRect = New-WidgetRect -Left -100 -Top 50 -Width 220 -Height 52
+    $leftHit = Get-WidgetRevealHitArea -Edge left -WorkingArea $area -WindowRect $hiddenRect
+    Assert-WidgetEqual $leftHit.Left 100 "left reveal x"
+    Assert-WidgetEqual $leftHit.Width 20 "left reveal width"
+
+    $hiddenRect = New-WidgetRect -Left 1280 -Top 50 -Width 220 -Height 52
+    $rightHit = Get-WidgetRevealHitArea -Edge right -WorkingArea $area -WindowRect $hiddenRect
+    Assert-WidgetEqual $rightHit.Left 1280 "right reveal x"
+    Assert-WidgetEqual $rightHit.Width 20 "right reveal width"
+
+    $hiddenRect = New-WidgetRect -Left 500 -Top 18 -Width 220 -Height 52
+    $topHit = Get-WidgetRevealHitArea -Edge top -WorkingArea $area -WindowRect $hiddenRect
+    Assert-WidgetEqual $topHit.Top 50 "top reveal y"
+    Assert-WidgetEqual $topHit.Height 20 "top reveal height"
+
+    $hiddenRect = New-WidgetRect -Left 500 -Top 830 -Width 220 -Height 52
+    $bottomHit = Get-WidgetRevealHitArea -Edge bottom -WorkingArea $area -WindowRect $hiddenRect
+    Assert-WidgetEqual $bottomHit.Top 830 "bottom reveal y"
+    Assert-WidgetEqual $bottomHit.Height 20 "bottom reveal height"
+    Complete-WidgetTest
+
     Start-WidgetTest "detects nearest edge and ignores distant drags"
-    $nearLeft = New-WidgetRect -Left 112 -Top 300 -Width 392 -Height 102
-    $nearTop = New-WidgetRect -Left 500 -Top 62 -Width 392 -Height 102
-    $floating = New-WidgetRect -Left 500 -Top 360 -Width 392 -Height 102
+    $nearLeft = New-WidgetRect -Left 112 -Top 300 -Width 220 -Height 52
+    $nearTop = New-WidgetRect -Left 500 -Top 62 -Width 220 -Height 52
+    $floating = New-WidgetRect -Left 500 -Top 360 -Width 220 -Height 52
     Assert-WidgetEqual (Get-WidgetNearestEdge -Rect $nearLeft -WorkingArea $area -Threshold 42) "left" "near left"
     Assert-WidgetEqual (Get-WidgetNearestEdge -Rect $nearTop -WorkingArea $area -Threshold 42) "top" "near top"
     Assert-WidgetEqual (Get-WidgetNearestEdge -Rect $floating -WorkingArea $area -Threshold 42) "none" "floating"
     Assert-WidgetEqual (Get-WidgetNearestEdge -Rect $floating -WorkingArea $area -Force) "top" "forced pinned edge"
+    Complete-WidgetTest
+
+    Start-WidgetTest "snaps release points on all four working-area edges"
+    $centerRect = New-WidgetRect -Left 500 -Top 360 -Width 220 -Height 52
+    $edgePoints = [ordered]@{
+        left = [pscustomobject]@{ X = 104; Y = 400 }
+        right = [pscustomobject]@{ X = 1296; Y = 400 }
+        top = [pscustomobject]@{ X = 700; Y = 54 }
+        bottom = [pscustomobject]@{ X = 700; Y = 846 }
+    }
+    foreach ($edgeName in @("left", "right", "top", "bottom")) {
+        $resolved = Resolve-WidgetDockEdge `
+            -Rect $centerRect `
+            -WorkingArea $area `
+            -ReleasePoint $edgePoints[$edgeName] `
+            -Dpi 96
+        Assert-WidgetEqual $resolved $edgeName "$edgeName release point"
+    }
+    Complete-WidgetTest
+
+    Start-WidgetTest "keeps release points outside the edge threshold floating"
+    $outsidePoints = [ordered]@{
+        left = [pscustomobject]@{ X = 141; Y = 400 }
+        right = [pscustomobject]@{ X = 1259; Y = 400 }
+        top = [pscustomobject]@{ X = 700; Y = 91 }
+        bottom = [pscustomobject]@{ X = 700; Y = 809 }
+    }
+    foreach ($edgeName in @("left", "right", "top", "bottom")) {
+        $resolved = Resolve-WidgetDockEdge `
+            -Rect $centerRect `
+            -WorkingArea $area `
+            -ReleasePoint $outsidePoints[$edgeName] `
+            -Dpi 96
+        Assert-WidgetEqual $resolved "none" "$edgeName outside threshold"
+    }
+    Complete-WidgetTest
+
+    Start-WidgetTest "scales dock threshold for physical DPI"
+    Assert-WidgetEqual (Get-WidgetDockThresholdPixels -Dpi 96) 40 "96 DPI threshold"
+    Assert-WidgetEqual (Get-WidgetDockThresholdPixels -Dpi 120) 50 "125 percent DPI threshold"
+    Assert-WidgetEqual (Get-WidgetDockThresholdPixels -Dpi 144) 60 "150 percent DPI threshold"
+    Assert-WidgetEqual (Get-WidgetDockThresholdPixels -Dpi 192) 80 "200 percent DPI threshold"
+    $scaledBottom = Resolve-WidgetDockEdge `
+        -Rect $centerRect `
+        -WorkingArea $area `
+        -ReleasePoint ([pscustomobject]@{ X = 700; Y = 900 }) `
+        -Dpi 192
+    Assert-WidgetEqual $scaledBottom "bottom" "scaled threshold covers taskbar overshoot"
+    Complete-WidgetTest
+
+    Start-WidgetTest "uses rectangle edge when release point is central"
+    $rectAtLeft = New-WidgetRect -Left 112 -Top 360 -Width 220 -Height 52
+    $rectFallback = Resolve-WidgetDockEdge `
+        -Rect $rectAtLeft `
+        -WorkingArea $area `
+        -ReleasePoint ([pscustomobject]@{ X = 700; Y = 400 }) `
+        -Dpi 96
+    Assert-WidgetEqual $rectFallback "left" "rectangle fallback"
     Complete-WidgetTest
 
     Start-WidgetTest "persists settings atomically"
@@ -181,6 +313,23 @@ try {
         -Left 1920 -Top 0 -Width 2560 -Height 1440 `
         -WorkingLeft 1920 -WorkingTop 0 -WorkingWidth 2560 -WorkingHeight 1400
     $screens = @($primaryScreen, $secondaryScreen)
+    Start-WidgetTest "selects the screen under the release point"
+    $leftScreen = Select-WidgetScreenForPoint `
+        -Screens $screens `
+        -Point ([pscustomobject]@{ X = 1919; Y = 500 })
+    $rightScreen = Select-WidgetScreenForPoint `
+        -Screens $screens `
+        -Point ([pscustomobject]@{ X = 1920; Y = 500 })
+    Assert-WidgetEqual $leftScreen.DeviceName "\\.\DISPLAY1" "left side of seam"
+    Assert-WidgetEqual $rightScreen.DeviceName "\\.\DISPLAY2" "right side of seam"
+    $crossScreenEdge = Resolve-WidgetDockEdge `
+        -Rect $centerRect `
+        -WorkingArea $secondaryScreen.WorkingArea `
+        -ReleasePoint ([pscustomobject]@{ X = 1930; Y = 500 }) `
+        -Dpi 120
+    Assert-WidgetEqual $crossScreenEdge "left" "cross-screen left seam dock"
+    Complete-WidgetTest
+
     $offScreenSettings = [pscustomobject][ordered]@{
         Version = 1
         Pinned = $false
@@ -190,10 +339,10 @@ try {
         ScreenDeviceName = "\\.\MISSING"
         ScreenBounds = "9000,5000,1,1"
     }
-    $placement = Resolve-WidgetPlacement -Settings $offScreenSettings -Screens $screens -WindowWidth 392 -WindowHeight 102
+    $placement = Resolve-WidgetPlacement -Settings $offScreenSettings -Screens $screens -WindowWidth 220 -WindowHeight 52
     Assert-WidgetEqual $placement.Settings.ScreenDeviceName "\\.\DISPLAY1" "fallback to primary"
-    Assert-WidgetTrue ($placement.Left -ge 0 -and ($placement.Left + 392) -le 1920) "x remains accessible"
-    Assert-WidgetTrue ($placement.Top -ge 0 -and ($placement.Top + 102) -le 1152) "y remains accessible"
+    Assert-WidgetTrue ($placement.Left -ge 0 -and ($placement.Left + 220) -le 1920) "x remains accessible"
+    Assert-WidgetTrue ($placement.Top -ge 0 -and ($placement.Top + 52) -le 1152) "y remains accessible"
     Complete-WidgetTest
 
     Start-WidgetTest "resolves saved secondary-screen dock"
@@ -209,11 +358,11 @@ try {
     $secondaryPlacement = Resolve-WidgetPlacement `
         -Settings $secondarySettings `
         -Screens $screens `
-        -WindowWidth 392 `
-        -WindowHeight 102 `
+        -WindowWidth 220 `
+        -WindowHeight 52 `
         -Hidden $true
     Assert-WidgetEqual $secondaryPlacement.Settings.ScreenDeviceName "\\.\DISPLAY2" "secondary screen selected"
-    Assert-WidgetEqual $secondaryPlacement.Left 1548 "secondary left hidden x"
+    Assert-WidgetEqual $secondaryPlacement.Left 1720 "secondary left hidden x"
     Assert-WidgetEqual $secondaryPlacement.Top 400 "secondary top preserved"
     Complete-WidgetTest
 

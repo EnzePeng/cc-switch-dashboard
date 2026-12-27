@@ -1,0 +1,82 @@
+﻿{
+    "passed":  true,
+    "timestamp":  "2026-12-27T15:00:54.4420404Z",
+    "pid":  20600,
+    "dpi":  96,
+    "finalEdge":  "right",
+    "finalHidden":  true,
+    "finalWindow":  {
+                        "left":  1900,
+                        "top":  550,
+                        "width":  220,
+                        "height":  52,
+                        "topmost":  true
+                    },
+    "screens":  [
+                    {
+                        "deviceName":  "\\\\.\\DISPLAY1",
+                        "primary":  true,
+                        "bounds":  "{X=0,Y=0,Width=1920,Height=1200}",
+                        "workingArea":  "{X=0,Y=0,Width=1920,Height=1152}"
+                    }
+                ],
+    "edges":  [
+                  {
+                      "edge":  "left",
+                      "docked":  true,
+                      "autoHidden":  true,
+                      "dpi":  96,
+                      "window":  {
+                                     "left":  -200,
+                                     "top":  550,
+                                     "width":  220,
+                                     "height":  52
+                                 }
+                  },
+                  {
+                      "edge":  "top",
+                      "docked":  true,
+                      "autoHidden":  true,
+                      "dpi":  96,
+                      "window":  {
+                                     "left":  850,
+                                     "top":  -32,
+                                     "width":  220,
+                                     "height":  52
+                                 }
+                  },
+                  {
+                      "edge":  "bottom",
+                      "docked":  true,
+                      "autoHidden":  true,
+                      "dpi":  96,
+                      "window":  {
+                                     "left":  850,
+                                     "top":  1132,
+                                     "width":  220,
+                                     "height":  52
+                                 }
+                  },
+                  {
+                      "edge":  "right",
+                      "docked":  true,
+                      "autoHidden":  true,
+                      "dpi":  96,
+                      "window":  {
+                                     "left":  1900,
+                                     "top":  550,
+                                     "width":  220,
+                                     "height":  52
+                                 }
+                  }
+              ],
+    "failures":  [
+
+                 ],
+    "screenshots":  {
+                        "window":  "C:\\Users\\xiaoxin\\orca\\workspaces\\cc-switch-dashboard\\mobile-usage-dashboard\\verification\\widget-desktop-over-window.png",
+                        "closeup":  "C:\\Users\\xiaoxin\\orca\\workspaces\\cc-switch-dashboard\\mobile-usage-dashboard\\verification\\widget-compact-closeup.png",
+                        "autoHiddenDesktop":  "C:\\Users\\xiaoxin\\orca\\workspaces\\cc-switch-dashboard\\mobile-usage-dashboard\\verification\\widget-desktop-auto-hidden.png",
+                        "autoHiddenEdge":  "C:\\Users\\xiaoxin\\orca\\workspaces\\cc-switch-dashboard\\mobile-usage-dashboard\\verification\\widget-auto-hidden-right.png"
+                    }
+}
