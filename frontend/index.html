@@ -224,16 +224,22 @@
 
         <section class="panel models-panel" aria-labelledby="models-heading">
           <div class="panel-heading models-heading">
-            <div>
-              <p class="section-label">按估算费用排序</p>
+            <div class="models-heading-copy">
+              <p class="section-label" id="model-sort-label" aria-live="polite">按金额降序</p>
               <h2 id="models-heading">模型用量</h2>
             </div>
-            <span class="subtle-count" id="model-count">—</span>
+            <div class="models-heading-actions">
+              <span class="subtle-count" id="model-count">—</span>
+              <div class="model-sort-switch" id="model-sort-switch" role="group" aria-label="模型排序方式">
+                <button class="model-sort-button is-active" type="button" data-model-sort="cost" aria-pressed="true">按金额</button>
+                <button class="model-sort-button" type="button" data-model-sort="tokens" aria-pressed="false">按总 Token</button>
+              </div>
+            </div>
           </div>
           <div class="model-table-header" aria-hidden="true">
             <span>排名 / 模型</span>
             <span>费用与占比</span>
-            <span>请求与 Token</span>
+            <span>请求 / Token / 缓存</span>
           </div>
           <ol class="model-list" id="model-list"></ol>
           <div class="empty-inline" id="models-empty" hidden>
@@ -276,6 +282,8 @@
       <div class="model-usage">
         <span class="model-requests"></span>
         <span class="model-tokens"></span>
+        <span class="model-cache-rate"></span>
+        <span class="model-cache-read"></span>
       </div>
       <div class="model-share-track"><span></span></div>
     </li>

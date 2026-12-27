@@ -22,6 +22,7 @@ from server import (
     parse_usage_query,
     validate_date_range,
 )
+from server import _cache_hit_rate
 
 
 SCHEMA = """
@@ -310,6 +311,7 @@ class AggregationTests(unittest.TestCase):
         self.assertEqual(totals["output_tokens"], 155)
         self.assertEqual(totals["cache_read_tokens"], 650)
         self.assertEqual(totals["cache_creation_tokens"], 45)
+        self.assertAlmostEqual(totals["cache_hit_rate"], 0.543933)
         self.assertEqual(totals["total_tokens"], 1350)
         self.assertAlmostEqual(totals["cost_usd"], 0.015)
         self.assertAlmostEqual(totals["cost_cny"], 0.108)
@@ -331,11 +333,40 @@ class AggregationTests(unittest.TestCase):
         self.assertEqual([model["model"] for model in models], ["alpha", "beta"])
         self.assertEqual(models[0]["request_count"], 2)
         self.assertEqual(models[0]["input_tokens"], 1020)
+        self.assertEqual(models[0]["cache_read_tokens"], 600)
+        self.assertAlmostEqual(models[0]["cache_hit_rate"], 0.588235)
         self.assertEqual(models[0]["total_tokens"], 1125)
         self.assertAlmostEqual(models[0]["cost_cny"], 0.0936)
         self.assertAlmostEqual(models[0]["share"], 0.86666667)
         self.assertEqual([app["app_type"] for app in apps], ["codex", "claude"])
         self.assertEqual(apps[0]["request_count"], 2)
+
+    def test_cache_hit_rate_uses_aggregated_mixed_semantics(self) -> None:
+        result = aggregate_usage(
+            self.db_path,
+            date(2026, 12, 27),
+            date(2026, 12, 27),
+            Decimal("7.2"),
+        )
+        models = {model["model"]: model for model in result["by_model"]}
+
+        # alpha combines semantics=1 and semantics=2 rows. Its rate must be
+        # 600 / (1000 + 20), not an average of row-level rates.
+        self.assertEqual(models["alpha"]["input_tokens"], 1020)
+        self.assertEqual(models["alpha"]["cache_read_tokens"], 600)
+        self.assertAlmostEqual(models["alpha"]["cache_hit_rate"], 0.588235)
+        self.assertAlmostEqual(models["beta"]["cache_hit_rate"], 0.285714)
+        self.assertIsNone(_cache_hit_rate(50, 0))
+
+    def test_empty_range_has_null_cache_hit_rate(self) -> None:
+        result = aggregate_usage(
+            self.db_path,
+            date(2020, 1, 1),
+            date(2020, 1, 2),
+            Decimal("7.2"),
+        )
+        self.assertIsNone(result["totals"]["cache_hit_rate"])
+        self.assertTrue(all(day["cache_hit_rate"] is None for day in result["daily"]))
 
     def test_daily_buckets_include_zero_filled_dates(self) -> None:
         result = aggregate_usage(
@@ -426,6 +457,8 @@ class HttpApiTests(unittest.TestCase):
         self.assertEqual(meta["total_requests"], 5)
         self.assertEqual(usage_status, 200)
         self.assertEqual(usage["totals"]["request_count"], 3)
+        self.assertEqual(usage["by_model"][0]["cache_read_tokens"], 600)
+        self.assertAlmostEqual(usage["by_model"][0]["cache_hit_rate"], 0.588235)
 
     def test_invalid_range_is_useful_4xx(self) -> None:
         with self.assertRaises(urllib.error.HTTPError) as caught:

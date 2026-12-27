@@ -53,6 +53,9 @@
     sourceList: document.getElementById("source-list"),
     sourceTemplate: document.getElementById("source-row-template"),
     modelCount: document.getElementById("model-count"),
+    modelSortLabel: document.getElementById("model-sort-label"),
+    modelSortSwitch: document.getElementById("model-sort-switch"),
+    modelsPanel: document.querySelector(".models-panel"),
     modelList: document.getElementById("model-list"),
     modelTemplate: document.getElementById("model-row-template"),
     modelsEmpty: document.getElementById("models-empty"),
@@ -72,6 +75,7 @@
     meta: null,
     usage: null,
     today: "",
+    modelSortMetric: "cost",
     requestSequence: 0,
     controller: null,
     toastTimer: null,
@@ -600,7 +604,7 @@
     dom.metricCache.textContent = formatTokens(cacheTokens);
     dom.metricCache.title = exactTokens(cacheTokens);
     dom.metricCacheDetail.textContent = inputTokens > 0
-      ? `${integerFormatter.format(cacheTokens)} · 占输入 ${formatShare(cacheTokens / inputTokens)}`
+      ? `${integerFormatter.format(cacheTokens)} · 命中 ${formatPercent(totals.cache_hit_rate)}`
       : integerFormatter.format(cacheTokens);
     dom.metricTotalTokens.textContent = formatTokens(totalTokens);
     dom.metricTotalTokens.title = exactTokens(totalTokens);
@@ -619,7 +623,7 @@
     dom.rateInput.setAttribute("aria-invalid", "false");
 
     renderSources(usage.by_app_type || []);
-    renderModels(usage.by_model || []);
+    renderModels(usage.by_model || [], totalTokens);
     renderChart(usage.daily || []);
     renderDailyList(usage.daily || []);
   }
@@ -649,28 +653,85 @@
     dom.sourceList.append(fragment);
   }
 
-  function renderModels(models) {
+  function sortModels(models, metric) {
+    return [...models].sort((left, right) => {
+      const primary = metric === "tokens"
+        ? Number(right.total_tokens) - Number(left.total_tokens)
+        : Number(right.cost_cny) - Number(left.cost_cny);
+      if (primary !== 0) {
+        return primary;
+      }
+      const requests = Number(right.request_count) - Number(left.request_count);
+      if (requests !== 0) {
+        return requests;
+      }
+      return String(left.model || "").localeCompare(String(right.model || ""), "zh-CN");
+    });
+  }
+
+  function updateModelSortState(metric) {
+    state.modelSortMetric = metric;
+    const isTokens = metric === "tokens";
+    dom.modelSortLabel.textContent = isTokens ? "按总 Token 降序" : "按金额降序";
+    dom.modelsPanel.classList.toggle("is-token-sort", isTokens);
+    dom.modelsPanel.dataset.sortMetric = metric;
+    dom.modelList.setAttribute(
+      "aria-label",
+      isTokens ? "模型用量，按总 Token 降序" : "模型用量，按金额降序",
+    );
+    for (const button of dom.modelSortSwitch.querySelectorAll("[data-model-sort]")) {
+      const active = button.dataset.modelSort === metric;
+      button.classList.toggle("is-active", active);
+      button.setAttribute("aria-pressed", active ? "true" : "false");
+    }
+  }
+
+  function setModelSort(metric) {
+    if (metric !== "cost" && metric !== "tokens") {
+      return;
+    }
+    if (state.modelSortMetric === metric) {
+      return;
+    }
+    updateModelSortState(metric);
+    if (state.usage) {
+      renderModels(state.usage.by_model || [], Number(state.usage.totals.total_tokens) || 0);
+    }
+  }
+
+  function renderModels(models, totalTokens) {
     dom.modelList.replaceChildren();
+    updateModelSortState(state.modelSortMetric);
     dom.modelCount.textContent = models.length ? `${models.length} 个模型` : "暂无";
     dom.modelsEmpty.hidden = models.length > 0;
     if (!models.length) {
       return;
     }
 
+    const sortedModels = sortModels(models, state.modelSortMetric);
     const fragment = document.createDocumentFragment();
-    models.forEach((model, index) => {
+    sortedModels.forEach((model, index) => {
+      const selectedShare = state.modelSortMetric === "tokens"
+        ? (totalTokens > 0 ? (Number(model.total_tokens) || 0) / totalTokens : 0)
+        : Number(model.share) || 0;
       const node = dom.modelTemplate.content.firstElementChild.cloneNode(true);
+      node.dataset.model = model.model || "";
+      node.dataset.share = String(selectedShare);
       node.querySelector(".model-rank").textContent = String(index + 1).padStart(2, "0");
       node.querySelector(".model-name").textContent = model.model || "未知模型";
       node.querySelector(".model-share-label").textContent = `成功率 ${formatPercent(model.success_rate)}`;
       node.querySelector(".model-cost").textContent = formatMoney(model.cost_cny, "¥", { zero: "0" });
       node.querySelector(".model-cost").title = `USD 原始估算 ${formatMoney(model.cost_usd, "$")}`;
-      node.querySelector(".model-share").textContent = `占比 ${formatShare(model.share)}`;
+      node.querySelector(".model-share").textContent =
+        `${state.modelSortMetric === "tokens" ? "Token" : "金额"}占比 ${formatShare(selectedShare)}`;
       node.querySelector(".model-requests").textContent = `${integerFormatter.format(Number(model.request_count) || 0)} 次请求`;
-      node.querySelector(".model-tokens").textContent = `${formatTokens(model.total_tokens)} Token · ${formatShare(model.share)}`;
+      node.querySelector(".model-tokens").textContent = `${formatTokens(model.total_tokens)} Token`;
+      node.querySelector(".model-cache-rate").textContent = `缓存命中 ${formatPercent(model.cache_hit_rate)}`;
+      node.querySelector(".model-cache-read").textContent = `读取 ${formatTokens(model.cache_read_tokens)} Token`;
+      node.querySelector(".model-cache-read").title = exactTokens(model.cache_read_tokens);
       node.querySelector(".model-share-track span").style.setProperty(
         "--share",
-        `${Math.max(0, Math.min(100, Number(model.share) * 100))}%`,
+        `${Math.max(0, Math.min(100, selectedShare * 100))}%`,
       );
       fragment.append(node);
     });
@@ -1017,6 +1078,13 @@
     dom.rateInput.addEventListener("input", () => {
       dom.rateInput.setAttribute("aria-invalid", "false");
       setFieldError(dom.rateError, "");
+    });
+
+    dom.modelSortSwitch.addEventListener("click", (event) => {
+      const button = event.target.closest("[data-model-sort]");
+      if (button) {
+        setModelSort(button.dataset.modelSort);
+      }
     });
 
     window.addEventListener("resize", handleResize, { passive: true });

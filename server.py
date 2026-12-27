@@ -234,6 +234,12 @@ def _success_rate(request_count: int, success_count: int) -> Optional[float]:
     return round(success_count / request_count, 6)
 
 
+def _cache_hit_rate(cache_read_tokens: int, input_tokens: int) -> Optional[float]:
+    if input_tokens <= 0:
+        return None
+    return round(cache_read_tokens / input_tokens, 6)
+
+
 def _bucket_from_row(row: sqlite3.Row, rate: Decimal, total_cost: Decimal) -> Dict[str, Any]:
     request_count = int(row["request_count"] or 0)
     success_count = int(row["success_count"] or 0)
@@ -253,6 +259,7 @@ def _bucket_from_row(row: sqlite3.Row, rate: Decimal, total_cost: Decimal) -> Di
         "output_tokens": output_tokens,
         "cache_read_tokens": cache_read_tokens,
         "cache_creation_tokens": cache_creation_tokens,
+        "cache_hit_rate": _cache_hit_rate(cache_read_tokens, input_tokens),
         "total_tokens": input_tokens + output_tokens,
         "cost_usd": _money_float(cost_usd),
         "cost_cny": _money_float(cost_cny),
@@ -402,6 +409,7 @@ def aggregate_usage(
                     "output_tokens": 0,
                     "cache_read_tokens": 0,
                     "cache_creation_tokens": 0,
+                    "cache_hit_rate": None,
                     "total_tokens": 0,
                     "cost_usd": 0.0,
                     "cost_cny": 0.0,

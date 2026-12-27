@@ -11,7 +11,8 @@
 - 今天、最近 7 天、最近 30 天、本月和自定义日期范围。
 - 突出显示估算 CNY 费用，同时保留数据库中的 USD 原始估算。
 - 请求数、成功率、输入/输出/缓存读取/总 Token 指标。
-- 按估算费用排序的模型明细，以及客户端和每日趋势。
+- 模型明细展示缓存命中率与缓存读取量，并可在“按金额”和“按总 Token”之间排序。
+- 排名、占比和进度条会随模型排序指标同步切换。
 - 可在浏览器中修改并持久化的 USD 到 CNY 汇率。
 - 移动端优先布局，无横向滚动；SVG 图表无需悬停，并适配减少动画设置。
 - 加载、空数据、参数错误和数据库连接错误状态。
@@ -79,6 +80,8 @@ python server.py
 - `input_token_semantics = 1` 的记录中，`input_tokens` 已包含缓存 Token；其他语义下，
   输入总量按 `input_tokens + cache_read_tokens + cache_creation_tokens` 计算。响应中的
   `total_tokens` 始终等于规范化后的输入总量加输出 Token，避免重复计数。
+- 缓存命中率先聚合分子和分母再计算，不对逐请求命中率取平均。规范化输入大于零时，
+  `cache_hit_rate = cache_read_tokens / input_tokens`；无输入时为 `null`。
 - USD 金额来自日志中的 `total_cost_usd`。CNY 金额仅是按用户汇率换算的估算值，不代表供应商
   实际账单。默认固定汇率为 `7.20`。
 - API 最多接受连续 366 天的范围，并拒绝格式错误、1970 年以前、反向、未来结束日期和无效汇率。
@@ -116,7 +119,8 @@ Invoke-RestMethod `
 - `range`: 包含式日期、上海时间边界和天数。
 - `conversion`: 使用的 USD 到 CNY 汇率。
 - `totals`: 请求、成功、Token 和费用汇总。
-- `by_model`: 按 USD 成本降序的模型明细。
+- `by_model`: 默认按 USD 成本降序的模型明细，包含 `cache_read_tokens` 和
+  `cache_hit_rate`；前端可按总 Token 即时切换排序。
 - `by_app_type`: 客户端汇总。
 - `daily`: 补齐范围内零数据日期的每日序列。
 - `freshness`: 当前范围内的最新请求时间与数据库修改时间。
@@ -134,20 +138,34 @@ Invoke-RestMethod `
 
 ## 测试
 
-测试只使用标准库：
+Python 后端测试只使用标准库：
 
 ```powershell
 python -m unittest discover -s tests -v
 ```
 
 测试覆盖日期/汇率验证、上海时区边界、包含式结束日期、日期补齐、Token 语义、模型/客户端/
-每日聚合、HTTP 错误、API 健康检查和 SQLite 写入拒绝。
+每日聚合、聚合缓存命中率、HTTP 错误、API 健康检查和 SQLite 写入拒绝。
+
+金额/Token 排序使用 Playwright 浏览器测试（Node.js 18 或更高版本）。开发依赖仅用于测试，
+不影响服务运行时：
+
+```powershell
+npm install
+python server.py
+npm run test:browser -- http://127.0.0.1:8787
+```
+
+浏览器测试会验证默认金额排序、总 Token 排序、排名/占比/进度条切换、缓存指标展示、手机与桌面
+布局、控制台和网络错误，并生成下方截图。
 
 ## 验证截图
 
 - 手机 390×844 首屏：`verification/mobile-viewport.png`
 - 手机完整页面：`verification/mobile.png`
 - 桌面 1440 宽度完整页面：`verification/desktop.png`
+- 手机模型排序与缓存指标：`verification/model-sort-mobile.png`
+- 桌面模型排序与缓存指标：`verification/model-sort-desktop.png`
 
 ## 项目结构
 
@@ -158,5 +176,7 @@ frontend/index.html       页面结构
 frontend/styles.css       移动端优先样式
 frontend/app.js           交互、格式化和本地 SVG 图表
 tests/test_server.py      自动化测试
+tests/browser_sort_test.js 缓存指标与模型排序浏览器测试
+package.json              Playwright 开发依赖与浏览器测试命令
 verification/             手机与桌面浏览器截图
 ```
