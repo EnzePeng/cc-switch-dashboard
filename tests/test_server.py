@@ -14,8 +14,10 @@ from pathlib import Path
 
 from server import (
     ApiValidationError,
+    CCRateResolver,
     DashboardHTTPServer,
     DashboardRequestHandler,
+    DEFAULT_RATE,
     aggregate_rolling_usage,
     aggregate_usage,
     connect_readonly,
@@ -252,6 +254,171 @@ def create_rolling_fixture(path: Path) -> None:
         connection.commit()
     finally:
         connection.close()
+
+
+class RateResolutionTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.temp_directory = tempfile.TemporaryDirectory()
+        self.settings_path = Path(self.temp_directory.name) / "settings.json"
+
+    def tearDown(self) -> None:
+        self.temp_directory.cleanup()
+
+    def write_settings(self, display) -> None:
+        self.settings_path.write_text(
+            json.dumps({"usageDisplay": display}),
+            encoding="utf-8",
+        )
+
+    def test_auto_and_manual_sources_support_snake_case_fields(self) -> None:
+        resolver = CCRateResolver(self.settings_path)
+        self.write_settings(
+            {
+                "currency": "CNY",
+                "rate_source": "auto",
+                "auto_rate_cny": 6.685703,
+                "manual_rate_cny": 7.2,
+                "rate_provider": "open.er-api.com",
+                "rate_fetched_at_ms": 1798513048193,
+            }
+        )
+        auto = resolver.resolve()
+        self.assertEqual(auto.rate, Decimal("6.685703"))
+        self.assertEqual(auto.source, "cc-switch")
+        self.assertEqual(auto.state, "auto")
+        self.assertEqual(auto.provider, "open.er-api.com")
+        self.assertEqual(auto.fetched_at_ms, 1798513048193)
+
+        self.write_settings(
+            {
+                "currency": "CNY",
+                "rate_source": "manual",
+                "auto_rate_cny": 6.685703,
+                "manual_rate_cny": 7.35,
+            }
+        )
+        manual = resolver.resolve()
+        self.assertEqual(manual.rate, Decimal("7.35"))
+        self.assertEqual(manual.source, "cc-switch")
+        self.assertEqual(manual.state, "manual")
+
+    def test_current_camel_case_nested_maps_are_supported(self) -> None:
+        self.write_settings(
+            {
+                "currency": "CNY",
+                "exchangeRates": {"CNY": 7.2},
+                "rateSource": "auto",
+                "autoExchangeRates": {"CNY": 6.691605, "EUR": 0.936437},
+                "rateFetchedAt": 1798513048193,
+                "rateProvider": "open.er-api.com",
+            }
+        )
+        resolution = CCRateResolver(self.settings_path).resolve()
+        self.assertEqual(resolution.rate, Decimal("6.691605"))
+        self.assertEqual(resolution.state, "auto")
+        self.assertEqual(resolution.provider, "open.er-api.com")
+
+    def test_missing_malformed_and_unreadable_settings_fall_back_clearly(self) -> None:
+        resolver = CCRateResolver(self.settings_path)
+        missing = resolver.resolve()
+        self.assertEqual(missing.rate, DEFAULT_RATE)
+        self.assertEqual(missing.source, "fallback")
+        self.assertEqual(missing.state, "default")
+        self.assertEqual(missing.reason, "settings_missing")
+        self.assertIn("默认值", missing.warning or "")
+
+        self.settings_path.write_text("{not-json", encoding="utf-8")
+        malformed = CCRateResolver(self.settings_path).resolve()
+        self.assertEqual(malformed.source, "fallback")
+        self.assertEqual(malformed.reason, "settings_invalid_json")
+
+        self.write_settings(
+            {
+                "currency": "CNY",
+                "rate_source": "auto",
+            }
+        )
+        missing_rate = CCRateResolver(self.settings_path).resolve()
+        self.assertEqual(missing_rate.source, "fallback")
+        self.assertEqual(missing_rate.reason, "auto_rate_missing")
+
+        unreadable = CCRateResolver(Path(self.temp_directory.name)).resolve()
+        self.assertEqual(unreadable.source, "fallback")
+        self.assertEqual(unreadable.reason, "settings_unreadable")
+
+    def test_invalid_zero_nan_and_out_of_bounds_rates_fall_back(self) -> None:
+        for invalid in [0, "NaN", "Infinity", -1, 0.001, 100.01, "not-a-number"]:
+            with self.subTest(invalid=invalid):
+                self.write_settings(
+                    {
+                        "currency": "CNY",
+                        "rate_source": "auto",
+                        "auto_rate_cny": invalid,
+                        "manual_rate_cny": 7.2,
+                    }
+                )
+                resolution = CCRateResolver(self.settings_path).resolve()
+                self.assertEqual(resolution.rate, DEFAULT_RATE)
+                self.assertEqual(resolution.source, "fallback")
+                self.assertEqual(resolution.reason, "rate_invalid")
+
+        self.settings_path.write_text(
+            '{"usageDisplay":{"rate_source":"auto","auto_rate_cny":NaN}}',
+            encoding="utf-8",
+        )
+        non_finite_json = CCRateResolver(self.settings_path).resolve()
+        self.assertEqual(non_finite_json.rate, DEFAULT_RATE)
+        self.assertEqual(non_finite_json.source, "fallback")
+        self.assertEqual(non_finite_json.reason, "settings_invalid_json")
+
+    def test_file_updates_are_seen_without_recreating_resolver(self) -> None:
+        resolver = CCRateResolver(self.settings_path)
+        self.write_settings(
+            {
+                "currency": "CNY",
+                "rate_source": "auto",
+                "auto_rate_cny": 6.5,
+                "manual_rate_cny": 7.2,
+            }
+        )
+        self.assertEqual(resolver.resolve().rate, Decimal("6.5"))
+
+        self.write_settings(
+            {
+                "currency": "CNY",
+                "rate_source": "auto",
+                "auto_rate_cny": 6.75,
+                "manual_rate_cny": 7.2,
+            }
+        )
+        self.assertEqual(resolver.resolve().rate, Decimal("6.75"))
+
+    def test_last_known_rate_is_used_when_settings_become_invalid(self) -> None:
+        resolver = CCRateResolver(self.settings_path)
+        self.write_settings(
+            {
+                "currency": "CNY",
+                "rate_source": "auto",
+                "auto_rate_cny": 6.6,
+                "manual_rate_cny": 7.2,
+            }
+        )
+        self.assertEqual(resolver.resolve().rate, Decimal("6.6"))
+        self.settings_path.write_text("{broken", encoding="utf-8")
+
+        fallback = resolver.resolve()
+        self.assertEqual(fallback.rate, Decimal("6.6"))
+        self.assertEqual(fallback.source, "fallback")
+        self.assertEqual(fallback.state, "last-known")
+        self.assertEqual(fallback.reason, "settings_invalid_json")
+        self.assertIn("上次有效值", fallback.warning or "")
+
+    def test_explicit_override_takes_precedence_without_reading_settings(self) -> None:
+        self.settings_path.write_text("{broken", encoding="utf-8")
+        resolution = CCRateResolver(self.settings_path).resolve(Decimal("7.35"))
+        self.assertEqual(resolution.rate, Decimal("7.35"))
+        self.assertEqual(resolution.source, "request")
+        self.assertEqual(resolution.state, "explicit")
 
 
 class ValidationTests(unittest.TestCase):
@@ -641,11 +808,28 @@ class HttpApiTests(unittest.TestCase):
     def setUp(self) -> None:
         self.temp_directory = tempfile.TemporaryDirectory()
         self.db_path = Path(self.temp_directory.name) / "fixture.db"
+        self.settings_path = Path(self.temp_directory.name) / "settings.json"
         create_fixture(self.db_path)
+        self.settings_path.write_text(
+            json.dumps(
+                {
+                    "usageDisplay": {
+                        "currency": "CNY",
+                        "exchangeRates": {"CNY": 7.2},
+                        "rateSource": "auto",
+                        "autoExchangeRates": {"CNY": 6.685703},
+                        "rateFetchedAt": 1798513048193,
+                        "rateProvider": "open.er-api.com",
+                    }
+                }
+            ),
+            encoding="utf-8",
+        )
         self.server = DashboardHTTPServer(
             ("127.0.0.1", 0),
             DashboardRequestHandler,
             self.db_path,
+            self.settings_path,
         )
         self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
         self.thread.start()
@@ -665,17 +849,61 @@ class HttpApiTests(unittest.TestCase):
         health_status, health = self.get_json("/api/health")
         meta_status, meta = self.get_json("/api/meta")
         usage_status, usage = self.get_json(
-            "/api/usage?start=2026-12-27&end=2026-12-27&rate=7.2"
+            "/api/usage?start=2026-12-27&end=2026-12-27"
         )
 
         self.assertEqual(health_status, 200)
         self.assertTrue(health["read_only"])
         self.assertEqual(meta_status, 200)
         self.assertEqual(meta["total_requests"], 5)
+        self.assertAlmostEqual(meta["default_rate"], 6.685703)
+        self.assertEqual(meta["rate"]["rate_source"], "cc-switch")
+        self.assertEqual(meta["rate"]["rate_state"], "auto")
         self.assertEqual(usage_status, 200)
         self.assertEqual(usage["totals"]["request_count"], 3)
         self.assertEqual(usage["by_model"][0]["cache_read_tokens"], 600)
         self.assertAlmostEqual(usage["by_model"][0]["cache_hit_rate"], 0.588235)
+        self.assertAlmostEqual(usage["conversion"]["usd_to_cny"], 6.685703)
+        self.assertEqual(usage["conversion"]["rate_source"], "cc-switch")
+        self.assertEqual(usage["conversion"]["rate_state"], "auto")
+        self.assertAlmostEqual(
+            usage["totals"]["cost_cny"],
+            usage["totals"]["cost_usd"] * 6.685703,
+            places=7,
+        )
+
+    def test_meta_and_usage_reload_settings_and_explicit_rate_wins(self) -> None:
+        _, initial_usage = self.get_json(
+            "/api/usage?start=2026-12-27&end=2026-12-27"
+        )
+        self.assertAlmostEqual(initial_usage["conversion"]["usd_to_cny"], 6.685703)
+
+        self.settings_path.write_text(
+            json.dumps(
+                {
+                    "usageDisplay": {
+                        "currency": "CNY",
+                        "rate_source": "auto",
+                        "auto_rate_cny": 6.8,
+                        "manual_rate_cny": 7.3,
+                    }
+                }
+            ),
+            encoding="utf-8",
+        )
+        _, updated_meta = self.get_json("/api/meta")
+        _, updated_usage = self.get_json(
+            "/api/usage?start=2026-12-27&end=2026-12-27"
+        )
+        self.assertAlmostEqual(updated_meta["default_rate"], 6.8)
+        self.assertAlmostEqual(updated_usage["conversion"]["usd_to_cny"], 6.8)
+
+        _, overridden_usage = self.get_json(
+            "/api/usage?start=2026-12-27&end=2026-12-27&rate=7.35"
+        )
+        self.assertAlmostEqual(overridden_usage["conversion"]["usd_to_cny"], 7.35)
+        self.assertEqual(overridden_usage["conversion"]["rate_source"], "request")
+        self.assertEqual(overridden_usage["conversion"]["rate_state"], "explicit")
 
     def test_invalid_range_is_useful_4xx(self) -> None:
         with self.assertRaises(urllib.error.HTTPError) as caught:
@@ -688,12 +916,14 @@ class HttpApiTests(unittest.TestCase):
         self.assertEqual(payload["error"]["code"], "reversed_range")
 
     def test_rolling_window_endpoint_and_validation(self) -> None:
-        status, usage = self.get_json("/api/usage?window=5m&rate=7.2")
+        status, usage = self.get_json("/api/usage?window=5m")
         self.assertEqual(status, 200)
         self.assertEqual(usage["mode"], "rolling")
         self.assertEqual(usage["range"]["bucket_count"], 10)
         self.assertEqual(usage["trend"]["bucket_count"], 10)
         self.assertEqual(len(usage["trend"]["buckets"]), 10)
+        self.assertAlmostEqual(usage["conversion"]["usd_to_cny"], 6.685703)
+        self.assertEqual(usage["conversion"]["rate_source"], "cc-switch")
 
         for path, expected_code in [
             ("/api/usage?window=15m&rate=7.2", "invalid_window"),

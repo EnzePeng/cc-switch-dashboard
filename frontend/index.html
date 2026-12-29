@@ -173,8 +173,10 @@
             <form class="rate-form" id="rate-form" novalidate>
               <label for="rate-input">汇率</label>
               <span class="rate-equation">$1 = ¥</span>
-              <input id="rate-input" name="rate" type="number" inputmode="decimal" min="0.0001" max="1000" step="0.0001" aria-describedby="rate-error" required>
-              <button class="secondary-button" type="submit">应用汇率</button>
+              <input id="rate-input" name="rate" type="number" inputmode="decimal" min="0.0001" max="1000" step="0.0001" placeholder="读取中" aria-describedby="rate-source rate-error" required>
+              <span class="rate-source" id="rate-source" aria-live="polite">正在读取 CC Switch 汇率</span>
+              <button class="secondary-button" id="rate-apply" type="submit">应用覆盖</button>
+              <button class="rate-reset" id="rate-reset" type="button" hidden>恢复 CC Switch</button>
               <p class="field-error" id="rate-error" role="alert" hidden></p>
             </form>
             <p class="boundary-text" id="boundary-text"></p>
@@ -262,7 +264,7 @@
     </main>
 
     <footer class="app-footer">
-      <p>数据来自 CC Switch 请求日志，全程只读。CNY 金额按设定汇率估算，不代表实际账单。</p>
+      <p>数据来自 CC Switch 请求日志，汇率读取自 CC Switch 设置，全程只读。CNY 金额为估算，不代表实际账单。</p>
       <p id="generated-at">尚未生成</p>
     </footer>
   </div>

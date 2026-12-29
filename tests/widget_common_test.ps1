@@ -136,12 +136,21 @@ try {
             cache_hit_rate = 0.961
             cost_cny = 23.48
         }
+        conversion = [ordered]@{
+            usd_to_cny = 6.691605
+            rate_source = "cc-switch"
+            rate_state = "auto"
+            rate_provider = "open.er-api.com"
+        }
         generated_at = "2026-12-27T12:00:00Z"
     }
     $usage = ConvertFrom-WidgetUsageJson -Json ($payload | ConvertTo-Json -Depth 4)
     Assert-WidgetEqual $usage.TotalTokens 123456789 "total_tokens parsed"
     Assert-WidgetEqual $usage.CacheHitRate 0.961 "cache_hit_rate parsed"
     Assert-WidgetEqual $usage.CostCny 23.48 "cost_cny parsed"
+    Assert-WidgetEqual $usage.RateCny 6.691605 "usd_to_cny parsed"
+    Assert-WidgetEqual $usage.RateSource "cc-switch" "rate_source parsed"
+    Assert-WidgetEqual $usage.RateState "auto" "rate_state parsed"
     Assert-WidgetEqual $usage.GeneratedAt "2026-12-27T12:00:00Z" "generated_at parsed"
     Complete-WidgetTest
 
@@ -167,6 +176,10 @@ try {
     $rows = Get-WidgetDisplayRows -State "data" -Usage $usage
     Assert-WidgetEqual $rows.Row1 "Token 1.23 亿 · 缓存 96.1%" "primary row"
     Assert-WidgetEqual $rows.Row2 "≈ ¥23.48" "secondary row"
+    $rateToolTip = Get-WidgetRateToolTip -Usage $usage
+    Assert-WidgetTrue ($rateToolTip.Contains("CC Switch 自动汇率")) "rate source tooltip"
+    Assert-WidgetTrue ($rateToolTip.Contains("6.691605")) "rate value tooltip"
+    Assert-WidgetTrue ($rateToolTip.Contains("open.er-api.com")) "rate provider tooltip"
     Complete-WidgetTest
 
     Start-WidgetTest "uses the compact 192 by 52 target geometry"

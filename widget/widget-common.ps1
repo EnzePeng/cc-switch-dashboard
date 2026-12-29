@@ -119,6 +119,50 @@ function ConvertFrom-WidgetUsageJson {
         $generatedAt = [string]$payload.generated_at
     }
 
+    $rateCny = $null
+    $rateSource = $null
+    $rateState = $null
+    $rateProvider = $null
+    $rateWarning = $null
+    if (
+        $payload.PSObject.Properties["conversion"] -and
+        $null -ne $payload.conversion
+    ) {
+        $conversion = $payload.conversion
+        if ($conversion.PSObject.Properties["usd_to_cny"]) {
+            $rateCny = ConvertTo-WidgetFiniteDouble `
+                -Value $conversion.usd_to_cny `
+                -FieldName "conversion.usd_to_cny"
+        }
+        foreach ($name in @("rate_source", "source")) {
+            if (
+                $conversion.PSObject.Properties[$name] -and
+                -not [string]::IsNullOrWhiteSpace([string]$conversion.$name)
+            ) {
+                $rateSource = [string]$conversion.$name
+                break
+            }
+        }
+        if (
+            $conversion.PSObject.Properties["rate_state"] -and
+            -not [string]::IsNullOrWhiteSpace([string]$conversion.rate_state)
+        ) {
+            $rateState = [string]$conversion.rate_state
+        }
+        if (
+            $conversion.PSObject.Properties["rate_provider"] -and
+            -not [string]::IsNullOrWhiteSpace([string]$conversion.rate_provider)
+        ) {
+            $rateProvider = [string]$conversion.rate_provider
+        }
+        if (
+            $conversion.PSObject.Properties["rate_warning"] -and
+            -not [string]::IsNullOrWhiteSpace([string]$conversion.rate_warning)
+        ) {
+            $rateWarning = [string]$conversion.rate_warning
+        }
+    }
+
     if (-not $payload.totals.PSObject.Properties["total_tokens"]) {
         throw "Usage response is missing totals.total_tokens."
     }
@@ -135,6 +179,11 @@ function ConvertFrom-WidgetUsageJson {
             -Value $payload.totals.cost_cny `
             -FieldName "totals.cost_cny"
         GeneratedAt = $generatedAt
+        RateCny = $rateCny
+        RateSource = $rateSource
+        RateState = $rateState
+        RateProvider = $rateProvider
+        RateWarning = $rateWarning
     }
 }
 
@@ -209,6 +258,45 @@ function Format-WidgetMoney {
         $digits = 2
     }
     return Format-WidgetFixed -Value $numeric -Digits $digits
+}
+
+function Get-WidgetRateToolTip {
+    param($Usage)
+
+    if ($null -eq $Usage -or $null -eq $Usage.RateCny) {
+        return $null
+    }
+    $sourceText = switch ([string]$Usage.RateSource) {
+        "cc-switch" {
+            if ($Usage.RateState -eq "manual") {
+                "CC Switch 手动汇率"
+            } else {
+                "CC Switch 自动汇率"
+            }
+            break
+        }
+        "fallback" {
+            if ($Usage.RateState -eq "last-known") {
+                "备用汇率（上次有效）"
+            } else {
+                "备用汇率（默认）"
+            }
+            break
+        }
+        "request" { "手动覆盖汇率"; break }
+        default { "汇率来源未知" }
+    }
+    $parts = @(
+        "1 USD ≈ $(Format-WidgetFixed -Value $Usage.RateCny -Digits 6) CNY",
+        $sourceText
+    )
+    if (-not [string]::IsNullOrWhiteSpace([string]$Usage.RateProvider)) {
+        $parts += [string]$Usage.RateProvider
+    }
+    if (-not [string]::IsNullOrWhiteSpace([string]$Usage.RateWarning)) {
+        $parts += [string]$Usage.RateWarning
+    }
+    return $parts -join " · "
 }
 
 function Get-WidgetDisplayRows {

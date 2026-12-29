@@ -8,6 +8,7 @@ import re
 import socket
 import sqlite3
 import sys
+import threading
 import traceback
 from dataclasses import dataclass
 from datetime import date, datetime, time, timedelta, timezone
@@ -32,9 +33,12 @@ SHANGHAI_TZ = timezone(timedelta(hours=8), name="Asia/Shanghai")
 DEFAULT_HOST = "0.0.0.0"
 DEFAULT_PORT = 8787
 DEFAULT_DB_PATH = Path.home() / ".cc-switch" / "cc-switch.db"
+DEFAULT_SETTINGS_PATH = Path.home() / ".cc-switch" / "settings.json"
 DEFAULT_RATE = Decimal("7.20")
 MIN_RATE = Decimal("0.0001")
 MAX_RATE = Decimal("1000")
+MIN_CC_SWITCH_RATE = Decimal("0.01")
+MAX_CC_SWITCH_RATE = Decimal("100")
 MAX_RANGE_DAYS = 366
 MIN_SUPPORTED_DATE = date(1970, 1, 1)
 ROLLING_WINDOWS = {
@@ -91,6 +95,30 @@ class UsageRequest:
     start_date: Optional[date] = None
     end_date: Optional[date] = None
     window: Optional[str] = None
+    rate_explicit: bool = False
+
+
+@dataclass(frozen=True)
+class RateResolution:
+    rate: Decimal
+    source: str
+    state: str
+    reason: Optional[str] = None
+    warning: Optional[str] = None
+    provider: Optional[str] = None
+    fetched_at_ms: Optional[int] = None
+    settings_modified_at: Optional[str] = None
+
+    def metadata(self) -> Dict[str, Any]:
+        return {
+            "rate_source": self.source,
+            "rate_state": self.state,
+            "rate_reason": self.reason,
+            "rate_warning": self.warning,
+            "rate_provider": self.provider,
+            "rate_fetched_at_ms": self.fetched_at_ms,
+            "rate_settings_modified_at": self.settings_modified_at,
+        }
 
 
 def utc_now() -> datetime:
@@ -155,9 +183,9 @@ def validate_date_range(
     return start_date, end_date
 
 
-def parse_rate(value: Optional[str]) -> Decimal:
+def parse_rate(value: Optional[str], default_rate: Decimal = DEFAULT_RATE) -> Decimal:
     if value is None:
-        return DEFAULT_RATE
+        return default_rate
     raw_value = value.strip()
     if not raw_value:
         raise ApiValidationError("invalid_rate", "汇率不能为空。")
@@ -171,6 +199,248 @@ def parse_rate(value: Optional[str]) -> Decimal:
             f"汇率必须在 {MIN_RATE} 到 {MAX_RATE} 之间。",
         )
     return rate
+
+
+class _RateSettingsError(ValueError):
+    def __init__(self, reason: str) -> None:
+        super().__init__(reason)
+        self.reason = reason
+
+
+def _reject_json_constant(value: str) -> None:
+    raise ValueError(f"Unsupported JSON numeric constant: {value}")
+
+
+class CCRateResolver:
+    """Resolve the default USD/CNY rate from CC Switch's read-only settings."""
+
+    def __init__(self, settings_path: Path = DEFAULT_SETTINGS_PATH) -> None:
+        self.settings_path = settings_path.expanduser()
+        self._lock = threading.Lock()
+        self._last_known: Optional[RateResolution] = None
+
+    @staticmethod
+    def _field(container: Mapping[str, Any], *names: str) -> Any:
+        for name in names:
+            if name in container and container[name] is not None:
+                return container[name]
+        return None
+
+    @classmethod
+    def _nested_cny_rate(
+        cls,
+        display: Mapping[str, Any],
+        *map_names: str,
+    ) -> Any:
+        for map_name in map_names:
+            rates = cls._field(display, map_name)
+            if isinstance(rates, Mapping):
+                return cls._field(rates, "CNY", "cny")
+        return None
+
+    @staticmethod
+    def _parse_rate_value(value: Any) -> Optional[Decimal]:
+        if value is None or isinstance(value, bool):
+            return None
+        try:
+            rate = value if isinstance(value, Decimal) else Decimal(str(value))
+        except (InvalidOperation, TypeError, ValueError):
+            return None
+        if (
+            not rate.is_finite()
+            or rate < MIN_CC_SWITCH_RATE
+            or rate > MAX_CC_SWITCH_RATE
+        ):
+            return None
+        return rate
+
+    @staticmethod
+    def _integer_metadata(value: Any) -> Optional[int]:
+        if value is None or isinstance(value, bool):
+            return None
+        try:
+            parsed = int(value)
+        except (TypeError, ValueError, OverflowError):
+            return None
+        return parsed if parsed >= 0 else None
+
+    @staticmethod
+    def _string_metadata(value: Any) -> Optional[str]:
+        if not isinstance(value, str):
+            return None
+        stripped = value.strip()
+        return stripped or None
+
+    def _resolve_display(
+        self,
+        display: Mapping[str, Any],
+        settings_modified_at: Optional[str],
+    ) -> RateResolution:
+        currency = self._string_metadata(self._field(display, "currency"))
+        if currency is not None and currency.upper() != "CNY":
+            raise _RateSettingsError("unsupported_currency")
+
+        source = self._string_metadata(
+            self._field(display, "rate_source", "rateSource")
+        )
+        if source is None:
+            raise _RateSettingsError("rate_source_missing")
+        source = source.lower()
+        if source not in {"auto", "manual"}:
+            raise _RateSettingsError("unsupported_rate_source")
+
+        if source == "auto":
+            raw_rate = self._field(
+                display,
+                "auto_rate_cny",
+                "autoRateCny",
+                "autoRateCNY",
+            )
+            if raw_rate is None:
+                raw_rate = self._nested_cny_rate(
+                    display,
+                    "autoExchangeRates",
+                    "auto_exchange_rates",
+                )
+            reason = "auto_rate_missing"
+        else:
+            raw_rate = self._field(
+                display,
+                "manual_rate_cny",
+                "manualRateCny",
+                "manualRateCNY",
+            )
+            if raw_rate is None:
+                raw_rate = self._nested_cny_rate(
+                    display,
+                    "exchangeRates",
+                    "exchange_rates",
+                    "manualExchangeRates",
+                    "manual_exchange_rates",
+                )
+            reason = "manual_rate_missing"
+
+        rate = self._parse_rate_value(raw_rate)
+        if rate is None:
+            raise _RateSettingsError(
+                "rate_invalid" if raw_rate is not None else reason
+            )
+
+        resolution = RateResolution(
+            rate=rate,
+            source="cc-switch",
+            state=source,
+            provider=self._string_metadata(
+                self._field(display, "rate_provider", "rateProvider")
+            ),
+            fetched_at_ms=self._integer_metadata(
+                self._field(
+                    display,
+                    "rate_fetched_at_ms",
+                    "rateFetchedAtMs",
+                    "rateFetchedAt",
+                )
+            ),
+            settings_modified_at=settings_modified_at,
+        )
+        with self._lock:
+            self._last_known = resolution
+        return resolution
+
+    def _fallback(
+        self,
+        reason: str,
+        settings_modified_at: Optional[str] = None,
+    ) -> RateResolution:
+        labels = {
+            "settings_missing": "settings.json 不存在",
+            "settings_unreadable": "settings.json 无法读取",
+            "settings_invalid_json": "settings.json 不是有效 JSON",
+            "settings_invalid_structure": "settings.json 结构无效",
+            "usage_display_missing": "缺少 usageDisplay",
+            "unsupported_currency": "usageDisplay.currency 不是 CNY",
+            "rate_source_missing": "缺少 rate_source/rateSource",
+            "unsupported_rate_source": "rate_source/rateSource 不支持",
+            "auto_rate_missing": "缺少自动汇率",
+            "manual_rate_missing": "缺少手动汇率",
+            "rate_invalid": "所选汇率无效",
+        }
+        detail = labels.get(reason, reason)
+        with self._lock:
+            last_known = self._last_known
+        if last_known is not None:
+            return RateResolution(
+                rate=last_known.rate,
+                source="fallback",
+                state="last-known",
+                reason=reason,
+                warning=(
+                    f"CC Switch 汇率设置不可用（{detail}），"
+                    f"使用上次有效值 {last_known.rate}。"
+                ),
+                settings_modified_at=settings_modified_at,
+            )
+        return RateResolution(
+            rate=DEFAULT_RATE,
+            source="fallback",
+            state="default",
+            reason=reason,
+            warning=(
+                f"CC Switch 汇率设置不可用（{detail}），"
+                f"使用默认值 {DEFAULT_RATE}。"
+            ),
+            settings_modified_at=settings_modified_at,
+        )
+
+    def resolve(self, explicit_rate: Optional[Decimal] = None) -> RateResolution:
+        if explicit_rate is not None:
+            return RateResolution(
+                rate=explicit_rate,
+                source="request",
+                state="explicit",
+                reason="query_parameter",
+            )
+
+        try:
+            settings_stat = self.settings_path.stat()
+        except FileNotFoundError:
+            return self._fallback("settings_missing")
+        except OSError:
+            return self._fallback("settings_unreadable")
+
+        settings_modified_at = iso_utc(
+            datetime.fromtimestamp(settings_stat.st_mtime, tz=timezone.utc)
+        )
+        try:
+            raw_settings = self.settings_path.read_text(encoding="utf-8-sig")
+        except FileNotFoundError:
+            return self._fallback("settings_missing", settings_modified_at)
+        except (OSError, UnicodeError):
+            return self._fallback("settings_unreadable", settings_modified_at)
+
+        try:
+            settings = json.loads(
+                raw_settings,
+                parse_float=Decimal,
+                parse_constant=_reject_json_constant,
+            )
+        except (json.JSONDecodeError, TypeError, ValueError):
+            return self._fallback("settings_invalid_json", settings_modified_at)
+
+        if not isinstance(settings, Mapping):
+            return self._fallback("settings_invalid_structure", settings_modified_at)
+        display = settings.get("usageDisplay")
+        if not isinstance(display, Mapping):
+            return self._fallback("usage_display_missing", settings_modified_at)
+
+        try:
+            return self._resolve_display(display, settings_modified_at)
+        except _RateSettingsError as exc:
+            return self._fallback(exc.reason, settings_modified_at)
+        except Exception:
+            # A partially written or unexpectedly shaped settings file must never
+            # take down usage reporting.
+            return self._fallback("settings_invalid_structure", settings_modified_at)
 
 
 def _single_query_value(
@@ -192,12 +462,13 @@ def _single_query_value(
 def parse_usage_query(
     params: Mapping[str, Sequence[str]],
     now: Optional[datetime] = None,
+    default_rate: Decimal = DEFAULT_RATE,
 ) -> Tuple[date, date, Decimal]:
     start_text = _single_query_value(params, "start", "开始日期")
     end_text = _single_query_value(params, "end", "结束日期")
     rate_text = _single_query_value(params, "rate", "美元兑人民币汇率", required=False)
     start_date, end_date = validate_date_range(start_text or "", end_text or "", now)
-    return start_date, end_date, parse_rate(rate_text)
+    return start_date, end_date, parse_rate(rate_text, default_rate=default_rate)
 
 
 def normalize_captured_now(now: Optional[datetime] = None) -> datetime:
@@ -210,6 +481,7 @@ def normalize_captured_now(now: Optional[datetime] = None) -> datetime:
 def parse_usage_request(
     params: Mapping[str, Sequence[str]],
     now: Optional[datetime] = None,
+    default_rate: Decimal = DEFAULT_RATE,
 ) -> UsageRequest:
     window_text = _single_query_value(
         params,
@@ -238,8 +510,9 @@ def parse_usage_request(
             )
         return UsageRequest(
             mode="rolling",
-            rate=parse_rate(rate_text),
+            rate=parse_rate(rate_text, default_rate=default_rate),
             window=window_text,
+            rate_explicit=rate_text is not None,
         )
 
     start_text = _single_query_value(params, "start", "开始日期")
@@ -247,9 +520,10 @@ def parse_usage_request(
     start_date, end_date = validate_date_range(start_text or "", end_text or "", now)
     return UsageRequest(
         mode="calendar",
-        rate=parse_rate(rate_text),
+        rate=parse_rate(rate_text, default_rate=default_rate),
         start_date=start_date,
         end_date=end_date,
+        rate_explicit=rate_text is not None,
     )
 
 
@@ -670,7 +944,10 @@ def aggregate_rolling_usage(
         connection.close()
 
 
-def database_meta(db_path: Path) -> Dict[str, Any]:
+def database_meta(
+    db_path: Path,
+    rate_resolution: Optional[RateResolution] = None,
+) -> Dict[str, Any]:
     connection = connect_readonly(db_path)
     try:
         row = connection.execute(
@@ -688,6 +965,19 @@ def database_meta(db_path: Path) -> Dict[str, Any]:
     max_created_at = row["max_created_at"]
     available_start = epoch_to_date(min_created_at) if min_created_at is not None else None
     available_end = epoch_to_date(max_created_at) if max_created_at is not None else None
+    if rate_resolution is None:
+        rate_resolution = RateResolution(
+            rate=DEFAULT_RATE,
+            source="fallback",
+            state="default",
+            reason="rate_not_resolved",
+            warning=f"未解析汇率，使用默认值 {DEFAULT_RATE}。",
+        )
+    rate_metadata = {
+        "usd_to_cny": float(rate_resolution.rate),
+        "estimated": True,
+        **rate_resolution.metadata(),
+    }
     return {
         "timezone": TIMEZONE_NAME,
         "available_range": {
@@ -697,7 +987,8 @@ def database_meta(db_path: Path) -> Dict[str, Any]:
         "latest_request_at": epoch_to_iso(max_created_at),
         "database_modified_at": file_modified_at(db_path),
         "total_requests": int(row["total_requests"] or 0),
-        "default_rate": float(DEFAULT_RATE),
+        "default_rate": float(rate_resolution.rate),
+        "rate": rate_metadata,
         "generated_at": iso_utc(utc_now()),
     }
 
@@ -731,8 +1022,11 @@ class DashboardHTTPServer(ThreadingHTTPServer):
         server_address: Tuple[str, int],
         handler_class: type,
         db_path: Path,
+        settings_path: Optional[Path] = None,
     ) -> None:
         self.db_path = db_path
+        self.settings_path = (settings_path or DEFAULT_SETTINGS_PATH).expanduser()
+        self.rate_resolver = CCRateResolver(self.settings_path)
         super().__init__(server_address, handler_class)
 
 
@@ -865,7 +1159,8 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
 
     def _handle_meta(self) -> None:
         try:
-            payload = database_meta(self.server.db_path)
+            rate_resolution = self.server.rate_resolver.resolve()
+            payload = database_meta(self.server.db_path, rate_resolution)
         except (FileNotFoundError, sqlite3.Error):
             self._send_error_json(
                 HTTPStatus.SERVICE_UNAVAILABLE,
@@ -879,7 +1174,17 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
         try:
             params = parse_qs(query, keep_blank_values=True)
             captured_now = utc_now()
-            usage_request = parse_usage_request(params, now=captured_now)
+            default_rate_resolution = self.server.rate_resolver.resolve()
+            usage_request = parse_usage_request(
+                params,
+                now=captured_now,
+                default_rate=default_rate_resolution.rate,
+            )
+            rate_resolution = (
+                self.server.rate_resolver.resolve(usage_request.rate)
+                if usage_request.rate_explicit
+                else default_rate_resolution
+            )
             if usage_request.mode == "rolling":
                 payload = aggregate_rolling_usage(
                     self.server.db_path,
@@ -899,6 +1204,7 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
                     usage_request.rate,
                     generated_at=captured_now,
                 )
+            payload["conversion"].update(rate_resolution.metadata())
         except ApiValidationError as exc:
             self._send_error_json(exc.status, exc.code, exc.message)
             return
@@ -966,11 +1272,12 @@ def discover_lan_addresses() -> List[str]:
     return unique_private
 
 
-def print_startup_urls(host: str, port: int, db_path: Path) -> None:
+def print_startup_urls(host: str, port: int, db_path: Path, settings_path: Path) -> None:
     desktop_url = f"http://127.0.0.1:{port}"
     print("")
     print(APP_NAME)
     print(f"数据库: {db_path}（只读）")
+    print(f"汇率设置: {settings_path}（只读）")
     print(f"桌面访问: {desktop_url}")
     if host in {"0.0.0.0", ""}:
         lan_addresses = discover_lan_addresses()
@@ -1013,6 +1320,11 @@ def build_parser() -> argparse.ArgumentParser:
         default=os.environ.get("CCS_DB_PATH", str(DEFAULT_DB_PATH)),
         help="cc-switch.db 路径",
     )
+    parser.add_argument(
+        "--settings",
+        default=os.environ.get("CCS_SETTINGS_PATH", str(DEFAULT_SETTINGS_PATH)),
+        help="CC Switch settings.json 路径",
+    )
     return parser
 
 
@@ -1021,6 +1333,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     args = parser.parse_args(argv)
 
     db_path = Path(args.db).expanduser().resolve()
+    settings_path = Path(args.settings).expanduser().resolve()
     if not db_path.is_file():
         print(f"错误: 找不到数据库 {db_path}", file=sys.stderr)
         print(
@@ -1034,6 +1347,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             (args.host, args.port),
             DashboardRequestHandler,
             db_path,
+            settings_path,
         )
     except OSError as exc:
         occupied = getattr(exc, "winerror", None) == 10048 or exc.errno in {48, 98, 10048}
@@ -1048,7 +1362,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         return 1
 
     actual_port = server.server_address[1]
-    print_startup_urls(args.host, actual_port, db_path)
+    print_startup_urls(args.host, actual_port, db_path, settings_path)
     try:
         server.serve_forever()
     except KeyboardInterrupt:

@@ -2,7 +2,7 @@
   "use strict";
 
   const TIMEZONE = "Asia/Shanghai";
-  const RATE_STORAGE_KEY = "cc-switch-dashboard-usd-cny-rate";
+  const RATE_OVERRIDE_STORAGE_KEY = "cc-switch-dashboard-manual-rate-override-v1";
   const MAX_RANGE_DAYS = 366;
   const MIN_RATE = 0.0001;
   const MAX_RATE = 1000;
@@ -47,6 +47,9 @@
     metricTotalDetail: document.getElementById("metric-total-detail"),
     rateForm: document.getElementById("rate-form"),
     rateInput: document.getElementById("rate-input"),
+    rateApply: document.getElementById("rate-apply"),
+    rateReset: document.getElementById("rate-reset"),
+    rateSource: document.getElementById("rate-source"),
     rateError: document.getElementById("rate-error"),
     boundaryText: document.getElementById("boundary-text"),
     inlineError: document.getElementById("inline-error"),
@@ -78,7 +81,7 @@
     period: "today",
     customStart: "",
     customEnd: "",
-    rate: 7.2,
+    manualRate: null,
     meta: null,
     usage: null,
     today: "",
@@ -277,9 +280,9 @@
     return Number.isFinite(value) && value >= MIN_RATE && value <= MAX_RATE;
   }
 
-  function readStoredRate() {
+  function readStoredRateOverride() {
     try {
-      const raw = window.localStorage.getItem(RATE_STORAGE_KEY);
+      const raw = window.localStorage.getItem(RATE_OVERRIDE_STORAGE_KEY);
       if (raw === null) {
         return null;
       }
@@ -290,12 +293,67 @@
     }
   }
 
-  function storeRate(value) {
+  function storeRateOverride(value) {
     try {
-      window.localStorage.setItem(RATE_STORAGE_KEY, String(value));
+      window.localStorage.setItem(RATE_OVERRIDE_STORAGE_KEY, String(value));
     } catch (error) {
-      // The current session still keeps the selected rate when storage is unavailable.
+      // The current session still keeps the explicit override when storage is unavailable.
     }
+  }
+
+  function clearStoredRateOverride() {
+    try {
+      window.localStorage.removeItem(RATE_OVERRIDE_STORAGE_KEY);
+    } catch (error) {
+      // The in-memory override is still cleared when storage is unavailable.
+    }
+  }
+
+  function rateSourceLabel(metadata) {
+    if (metadata?.rate_source === "cc-switch") {
+      return metadata.rate_state === "manual"
+        ? "CC Switch 手动"
+        : "CC Switch 自动";
+    }
+    if (metadata?.rate_source === "request") {
+      return "手动覆盖";
+    }
+    if (metadata?.rate_source === "fallback") {
+      return metadata.rate_state === "last-known"
+        ? "备用 · 上次有效"
+        : "备用 · 默认";
+    }
+    return "汇率来源未知";
+  }
+
+  function renderRateMetadata(metadata) {
+    const displayMetadata = state.manualRate === null
+      ? metadata
+      : {
+          usd_to_cny: state.manualRate,
+          rate_source: "request",
+          rate_state: "explicit",
+        };
+    const value = Number(displayMetadata?.usd_to_cny);
+    if (
+      state.manualRate === null &&
+      validRate(value) &&
+      document.activeElement !== dom.rateInput
+    ) {
+      dom.rateInput.value = String(value);
+    }
+
+    dom.rateSource.textContent = rateSourceLabel(displayMetadata);
+    dom.rateSource.dataset.source = displayMetadata?.rate_source || "unknown";
+    dom.rateSource.classList.toggle("is-fallback", displayMetadata?.rate_source === "fallback");
+    dom.rateSource.classList.toggle("is-override", displayMetadata?.rate_source === "request");
+    const details = [
+      displayMetadata?.rate_provider ? `来源服务 ${displayMetadata.rate_provider}` : "",
+      displayMetadata?.rate_warning || "",
+    ].filter(Boolean);
+    dom.rateSource.title = details.join("；");
+    dom.rateReset.hidden = state.manualRate === null;
+    dom.rateApply.textContent = state.manualRate === null ? "应用覆盖" : "更新覆盖";
   }
 
   function isRollingPeriod(period = state.period) {
@@ -496,10 +554,13 @@
   async function loadMeta() {
     const meta = await apiJson("/api/meta");
     state.meta = meta;
-    if (readStoredRate() === null && validRate(Number(meta.default_rate)) && !state.usage) {
-      state.rate = Number(meta.default_rate);
-      dom.rateInput.value = String(state.rate);
-    }
+    renderRateMetadata(
+      meta.rate || {
+        usd_to_cny: meta.default_rate,
+        rate_source: "fallback",
+        rate_state: "default",
+      },
+    );
     return meta;
   }
 
@@ -536,7 +597,9 @@
       params.set("start", range.start);
       params.set("end", range.end);
     }
-    params.set("rate", String(state.rate));
+    if (state.manualRate !== null) {
+      params.set("rate", String(state.manualRate));
+    }
 
     try {
       const usage = await apiJson(`/api/usage?${params.toString()}`, {
@@ -748,7 +811,7 @@
         `时间边界：${usage.range.start_date} 00:00:00 至 ${usage.range.end_date} 23:59:59（${TIMEZONE}）`;
     }
 
-    dom.rateInput.value = String(usage.conversion?.usd_to_cny ?? state.rate);
+    renderRateMetadata(usage.conversion);
     dom.generatedAt.textContent = `页面生成 ${formatTimestamp(usage.generated_at)}`;
     dom.emptyBanner.hidden = requestCount > 0;
     dom.rateInput.setAttribute("aria-invalid", "false");
@@ -1247,8 +1310,24 @@
       }
       dom.rateInput.setAttribute("aria-invalid", "false");
       setFieldError(dom.rateError, "");
-      state.rate = rate;
-      storeRate(rate);
+      state.manualRate = rate;
+      storeRateOverride(rate);
+      renderRateMetadata({
+        usd_to_cny: rate,
+        rate_source: "request",
+        rate_state: "explicit",
+      });
+      requestUsage({ notify: true });
+    });
+
+    dom.rateReset.addEventListener("click", () => {
+      if (state.manualRate === null) {
+        return;
+      }
+      state.manualRate = null;
+      clearStoredRateOverride();
+      dom.rateReset.hidden = true;
+      dom.rateApply.textContent = "应用覆盖";
       requestUsage({ notify: true });
     });
 
@@ -1273,9 +1352,15 @@
     state.today = getShanghaiToday();
     state.customStart = addDays(state.today, -6);
     state.customEnd = state.today;
-    const storedRate = readStoredRate();
-    state.rate = storedRate ?? 7.2;
-    dom.rateInput.value = String(state.rate);
+    state.manualRate = readStoredRateOverride();
+    if (state.manualRate !== null) {
+      dom.rateInput.value = String(state.manualRate);
+      renderRateMetadata({
+        usd_to_cny: state.manualRate,
+        rate_source: "request",
+        rate_state: "explicit",
+      });
+    }
     dom.customStart.value = state.customStart;
     dom.customEnd.value = state.customEnd;
     updateCustomInputBounds();

@@ -131,6 +131,9 @@ function Write-WidgetRuntime {
                     cacheHitRate = $script:LastUsage.CacheHitRate
                     costCny = $script:LastUsage.CostCny
                     generatedAt = $script:LastUsage.GeneratedAt
+                    usdToCny = $script:LastUsage.RateCny
+                    rateSource = $script:LastUsage.RateSource
+                    rateState = $script:LastUsage.RateState
                 }
             } else {
                 $null
@@ -424,7 +427,8 @@ function Set-WidgetTextRows {
     param(
         [string]$Row1,
         [string]$Row2,
-        [string]$State
+        [string]$State,
+        [string]$RateToolTip
     )
 
     $script:LastRow1 = $Row1
@@ -448,6 +452,7 @@ function Set-WidgetTextRows {
         }
         if ($secondary) {
             $secondary.Text = $Row2
+            $secondary.ToolTip = $RateToolTip
         }
     }
     Write-WidgetRuntime -State "running"
@@ -560,10 +565,15 @@ function Refresh-WidgetUsage {
                 throw "Usage response contained an invalid cache hit rate."
             }
             $rows = Get-WidgetDisplayRows -State "data" -Usage $usage
+            $rateToolTip = Get-WidgetRateToolTip -Usage $usage
             $script:LastUsage = $usage
             $script:LastSuccessAt = (Get-Date).ToUniversalTime().ToString("o")
-            Set-WidgetTextRows -Row1 $rows.Row1 -Row2 $rows.Row2 -State "connected"
-            Write-WidgetLog -Level "info" -Message "refresh_ok date=$today total_tokens=$($usage.TotalTokens) cache_hit_rate=$($usage.CacheHitRate) cost_cny=$($usage.CostCny)"
+            Set-WidgetTextRows `
+                -Row1 $rows.Row1 `
+                -Row2 $rows.Row2 `
+                -State "connected" `
+                -RateToolTip $rateToolTip
+            Write-WidgetLog -Level "info" -Message "refresh_ok date=$today total_tokens=$($usage.TotalTokens) cache_hit_rate=$($usage.CacheHitRate) cost_cny=$($usage.CostCny) usd_to_cny=$($usage.RateCny) rate_source=$($usage.RateSource) rate_state=$($usage.RateState)"
         } catch {
             $message = $_.Exception.Message.Replace("`r", " ").Replace("`n", " ")
             Write-WidgetLog -Level "warn" -Message "refresh_failed date=$today error=$message"
@@ -577,20 +587,35 @@ function Refresh-WidgetUsage {
                         -State "data" `
                         -Usage $script:LastUsage `
                         -Detail "正在启动本地看板"
+                    $rateToolTip = Get-WidgetRateToolTip -Usage $script:LastUsage
                 } else {
                     $rows = Get-WidgetDisplayRows -State "loading" -Detail "正在启动本地看板"
+                    $rateToolTip = $null
                 }
-                Set-WidgetTextRows -Row1 $rows.Row1 -Row2 $rows.Row2 -State "starting"
+                Set-WidgetTextRows `
+                    -Row1 $rows.Row1 `
+                    -Row2 $rows.Row2 `
+                    -State "starting" `
+                    -RateToolTip $rateToolTip
                 Schedule-WidgetRefreshRetry
             } elseif ($script:LastUsage) {
                 $rows = Get-WidgetDisplayRows `
                     -State "data" `
                     -Usage $script:LastUsage `
                     -Detail "本地看板离线"
-                Set-WidgetTextRows -Row1 $rows.Row1 -Row2 $rows.Row2 -State "offline"
+                $rateToolTip = Get-WidgetRateToolTip -Usage $script:LastUsage
+                Set-WidgetTextRows `
+                    -Row1 $rows.Row1 `
+                    -Row2 $rows.Row2 `
+                    -State "offline" `
+                    -RateToolTip $rateToolTip
             } else {
                 $rows = Get-WidgetDisplayRows -State "offline"
-                Set-WidgetTextRows -Row1 $rows.Row1 -Row2 $rows.Row2 -State "offline"
+                Set-WidgetTextRows `
+                    -Row1 $rows.Row1 `
+                    -Row2 $rows.Row2 `
+                    -State "offline" `
+                    -RateToolTip $null
             }
         }
     } finally {

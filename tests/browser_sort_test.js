@@ -102,6 +102,70 @@ async function waitForDashboard(page) {
   });
 }
 
+function usageUrl(request) {
+  if (!request.url().includes("/api/usage?")) {
+    return null;
+  }
+  return new URL(request.url());
+}
+
+async function assertRateSourceVisible(page, label) {
+  const source = await page.locator("#rate-source").getAttribute("data-source");
+  assert(
+    source === "cc-switch" || source === "fallback",
+    `${label} rate source metadata is missing: ${source}`,
+  );
+  assert(
+    !(await page.locator("#rate-source").textContent()).includes("正在读取"),
+    `${label} rate source is still loading`,
+  );
+}
+
+async function exerciseExplicitRateOverride(page, label) {
+  const overrideResponse = page.waitForResponse(
+    (response) => {
+      if (!response.url().includes("/api/usage?") || response.status() !== 200) {
+        return false;
+      }
+      return new URL(response.url()).searchParams.get("rate") === "7.35";
+    },
+    { timeout: 10000 },
+  );
+  await page.locator("#rate-input").fill("7.35");
+  await page.locator("#rate-apply").click();
+  const overridden = await (await overrideResponse).json();
+  await waitForUsageIdle(page);
+  assert(overridden.conversion.usd_to_cny === 7.35, `${label} override rate mismatch`);
+  assert(overridden.conversion.rate_source === "request", `${label} override source mismatch`);
+  assert(
+    (await page.locator("#rate-source").textContent()).trim() === "手动覆盖",
+    `${label} override badge mismatch`,
+  );
+  assert(await page.locator("#rate-reset").isVisible(), `${label} reset control is hidden`);
+
+  const defaultResponse = page.waitForResponse(
+    (response) => {
+      if (!response.url().includes("/api/usage?") || response.status() !== 200) {
+        return false;
+      }
+      return !new URL(response.url()).searchParams.has("rate");
+    },
+    { timeout: 10000 },
+  );
+  await page.locator("#rate-reset").click();
+  const resetUsage = await (await defaultResponse).json();
+  await waitForUsageIdle(page);
+  assert(
+    resetUsage.conversion.rate_source === "cc-switch" ||
+      resetUsage.conversion.rate_source === "fallback",
+    `${label} reset did not return to server rate metadata`,
+  );
+  assert(
+    await page.locator("#rate-reset").isHidden(),
+    `${label} reset control remained visible`,
+  );
+}
+
 async function loadPeriod(page, period, heading) {
   const responsePromise = page.waitForResponse(
     (response) => response.url().includes("/api/usage?") && response.status() === 200,
@@ -397,10 +461,27 @@ async function setDocumentVisibility(page, hidden) {
       locale: "zh-CN",
       timezoneId: "Asia/Shanghai",
     });
+    await mobileContext.addInitScript(() => {
+      window.localStorage.setItem("cc-switch-dashboard-usd-cny-rate", "7.2");
+      window.localStorage.removeItem("cc-switch-dashboard-manual-rate-override-v1");
+    });
     const mobilePage = await mobileContext.newPage();
+    const mobileUsageUrls = [];
+    mobilePage.on("request", (request) => {
+      const url = usageUrl(request);
+      if (url) {
+        mobileUsageUrls.push(url);
+      }
+    });
     problems.push(...watchPage(mobilePage, "mobile"));
     await mobilePage.goto(BASE_URL, { waitUntil: "domcontentloaded" });
     await waitForDashboard(mobilePage);
+    assert(mobileUsageUrls.length > 0, "mobile initial usage request was not observed");
+    assert(
+      !mobileUsageUrls[0].searchParams.has("rate"),
+      "legacy persisted rate was sent on the default request",
+    );
+    await assertRateSourceVisible(mobilePage, "mobile initial");
     assert(
       (await mobilePage.locator('[data-period="today"]').getAttribute("aria-pressed")) === "true",
       "Today is not the default period",
@@ -443,6 +524,8 @@ async function setDocumentVisibility(page, hidden) {
     problems.push(...watchPage(desktopPage, "desktop"));
     await desktopPage.goto(BASE_URL, { waitUntil: "domcontentloaded" });
     await waitForDashboard(desktopPage);
+    await assertRateSourceVisible(desktopPage, "desktop initial");
+    await exerciseExplicitRateOverride(desktopPage, "desktop");
     await exerciseSorting(desktopPage, "desktop");
     const desktopOneHourUsage = await loadPeriod(desktopPage, "1h", "最近 1 小时");
     assertRollingMetadata(desktopOneHourUsage, "1h");
@@ -554,6 +637,7 @@ async function setDocumentVisibility(page, hidden) {
 
     assert(problems.length === 0, problems.join("\n"));
     console.log("PASS: 5-minute and 1-hour rolling API metadata and trend buckets");
+    console.log("PASS: legacy persisted rate ignored, CC Switch source shown, and explicit override reset");
     console.log("PASS: live-window sorting, cache rates, cache reads, and responsive layout");
     console.log("PASS: 30-second and 60-second timers, reset, hidden pause, and visible refresh");
     console.log(`PASS: screenshots ${path.join(OUTPUT_DIR, "rolling-5m-mobile.png")} and ${path.join(OUTPUT_DIR, "rolling-1h-desktop.png")}`);

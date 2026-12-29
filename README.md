@@ -2,7 +2,8 @@
 
 一个仅供本机与可信局域网使用的 CC Switch 用量仪表盘。它直接读取
 `~/.cc-switch/cc-switch.db`，按 Asia/Shanghai 日期展示 Token 用量、请求状态和
-估算费用，不要求复制数据库。
+估算费用；默认 USD/CNY 汇率只读来自 `~/.cc-switch/settings.json` 的 CC Switch
+`usageDisplay` 设置，不要求复制数据库，也不会运行单独的外部汇率服务。
 
 同一工作树还提供一个独立的 Windows 桌面浮动组件。它始终读取上海时区的“今天”，
 通过本机看板 API 获取已经归一化的 Token、缓存命中率和 CNY 估算费用，不会直接访问或
@@ -18,7 +19,8 @@
 - 请求数、成功率、输入/输出/缓存读取/总 Token 指标。
 - 模型明细展示缓存命中率与缓存读取量，并可在“按金额”和“按总 Token”之间排序。
 - 排名、占比和进度条会随模型排序指标同步切换。
-- 可在浏览器中修改并持久化的 USD 到 CNY 汇率。
+- 默认跟随 CC Switch 的自动或手动 USD/CNY 汇率，设置变化会在下一次 API 刷新时生效。
+- 浏览器只保存用户明确提交的手动覆盖；恢复后重新使用 CC Switch 当前汇率。
 - 移动端优先布局，无横向滚动；SVG 图表无需悬停，并适配减少动画设置。
 - 加载、空数据、参数错误和数据库连接错误状态。
 - 独立的 Windows WPF 浮动组件，置顶、可拖动、四边停靠、自动隐藏和托盘菜单。
@@ -133,12 +135,15 @@ Web 服务任务。组件目标尺寸为 `192×52` 逻辑像素，采用 Obsidia
 组件表面固定为两行：
 
 - 第一行：今天总 Token 与缓存命中率，例如 `Token 1.23 亿 · 缓存 96.1%`。
-- 第二行：按看板当前默认汇率语义得到的估算费用，例如 `≈ ¥23.48`。
+- 第二行：直接使用 API 已按 CC Switch 当前默认汇率换算的估算费用，例如 `≈ ¥23.48`。
 
 统计日期始终是 Asia/Shanghai 的今天，不继承浏览器当前选择的周期。组件每 30 秒自动
 读取 `http://127.0.0.1:8787/api/usage?start=今天&end=今天`，使用响应中的
 `totals.total_tokens`、`totals.cache_hit_rate` 和 `totals.cost_cny`。CNY 金额是估算值，
-不是供应商账单。
+不是供应商账单。组件不会发送固定 `rate` 参数，因此 CC Switch 设置变化后，下一次刷新会
+自动采用后端解析出的新汇率。紧凑的第二行不额外堆叠来源文案；将指针停留在金额上可看到
+`conversion.usd_to_cny`、CC Switch/备用/覆盖来源、提供商和回退警告。当前汇率与来源也会
+写入组件 `runtime.json` 并输出到 `widget.log`，供只读核验。
 
 ### 发布、安装与启动
 
@@ -269,6 +274,7 @@ python server.py
 | 变量 | 默认值 | 说明 |
 | --- | --- | --- |
 | `CCS_DB_PATH` | `~/.cc-switch/cc-switch.db` | CC Switch SQLite 数据库路径 |
+| `CCS_SETTINGS_PATH` | `~/.cc-switch/settings.json` | CC Switch 汇率设置文件路径，只读 |
 | `CCS_DASHBOARD_HOST` | `0.0.0.0` | 监听地址；默认允许局域网访问 |
 | `CCS_DASHBOARD_PORT` | `8787` | HTTP 端口 |
 
@@ -319,9 +325,18 @@ python server.py
   `total_tokens` 始终等于规范化后的输入总量加输出 Token，避免重复计数。
 - 缓存命中率先聚合分子和分母再计算，不对逐请求命中率取平均。规范化输入大于零时，
   `cache_hit_rate = cache_read_tokens / input_tokens`；无输入时为 `null`。
-- USD 金额来自日志中的 `total_cost_usd`。CNY 金额仅是按用户汇率换算的估算值，不代表供应商
-  实际账单。默认固定汇率为 `7.20`。
+- USD 金额来自日志中的 `total_cost_usd`。CNY 金额仅是按汇率换算的估算值，不代表供应商
+  实际账单。未显式传入 `rate` 时，后端在每次 `/api/meta` 和 `/api/usage` 请求时重新读取
+  CC Switch `usageDisplay`：`auto` 使用自动汇率，`manual` 使用手动汇率，并兼容
+  4.0.60 的 camelCase/nested map 序列化形式以及 snake_case 字段。
+- CC Switch 设置缺失、不可读、JSON 损坏、字段缺失或汇率不是有限正数/超出
+  USD/CNY 合理范围 `0.01` 到 `100` 时，API 不会报 500，也不会把结果标成 CC Switch 来源；
+  会使用内存中上一次有效汇率（`fallback/last-known`），否则使用 `7.20` 默认值
+  （`fallback/default`）。
+  设置文件没有写入，也没有汇率刷新线程或外部网络请求。
 - API 最多接受连续 366 天的范围，并拒绝格式错误、1970 年以前、反向、未来结束日期和无效汇率。
+- 浏览器不再自动发送旧版持久化的 `7.2`。只有用户点击“应用覆盖”后才会把显式 `rate`
+  参数发送给 API；点击“恢复 CC Switch”会清除覆盖并重新走服务端默认汇率。
 
 ## 只读设计
 
@@ -340,21 +355,26 @@ python server.py
 
 ### `GET /api/meta`
 
-返回可用日期范围、最新请求时间、数据库修改时间、总请求数和默认汇率。
+返回可用日期范围、最新请求时间、数据库修改时间、总请求数和当前默认汇率。
 
-### 日历范围：`GET /api/usage?start=YYYY-MM-DD&end=YYYY-MM-DD&rate=7.2`
+- 兼容字段 `default_rate`：当前解析出的 USD/CNY 数值。
+- `rate`：包含 `usd_to_cny`、`rate_source`（`cc-switch`、`fallback` 或 `request`）、
+  `rate_state`（如 `auto`、`manual`、`default`、`last-known`）、`rate_reason`、
+  `rate_warning`、`rate_provider`、`rate_fetched_at_ms` 和设置文件修改时间。
+
+### 日历范围：`GET /api/usage?start=YYYY-MM-DD&end=YYYY-MM-DD`
 
 示例：
 
 ```powershell
 Invoke-RestMethod `
-  "http://127.0.0.1:8787/api/usage?start=2026-12-27&end=2026-12-27&rate=7.2"
+  "http://127.0.0.1:8787/api/usage?start=2026-12-27&end=2026-12-27"
 ```
 
 主要字段：
 
 - `range`: 包含式日期、上海时间边界和天数。
-- `conversion`: 使用的 USD 到 CNY 汇率。
+- `conversion`: 使用的 USD 到 CNY 汇率及与 `/api/meta.rate` 相同的来源/状态元数据。
 - `totals`: 请求、成功、Token 和费用汇总。
 - `by_model`: 默认按 USD 成本降序的模型明细，包含 `cache_read_tokens` 和
   `cache_hit_rate`；前端可按总 Token 即时切换排序。
@@ -362,13 +382,13 @@ Invoke-RestMethod `
 - `daily`: 补齐范围内零数据日期的每日序列。
 - `freshness`: 当前范围内的最新请求时间与数据库修改时间。
 
-### 滚动窗口：`GET /api/usage?window=5m&rate=7.2`
+### 滚动窗口：`GET /api/usage?window=5m`
 
 `window` 严格支持 `5m` 和 `1h`，不能与 `start` 或 `end` 同时使用。无效窗口返回
 `400 invalid_window`，参数冲突返回 `400 conflicting_parameters`。
 
 ```powershell
-Invoke-RestMethod "http://127.0.0.1:8787/api/usage?window=5m&rate=7.2"
+Invoke-RestMethod "http://127.0.0.1:8787/api/usage?window=5m"
 ```
 
 滚动响应使用 `mode: "rolling"`，并提供：
@@ -379,6 +399,16 @@ Invoke-RestMethod "http://127.0.0.1:8787/api/usage?window=5m&rate=7.2"
 
 前端在 5 分钟窗口每 30 秒刷新，在 1 小时窗口每 60 秒刷新。标签页隐藏时暂停计时并中止进行中的
 实时请求，重新可见时立即刷新并恢复计时；手动刷新仍会重置计时。
+
+显式覆盖仍可用于临时比较或核对：
+
+```powershell
+Invoke-RestMethod `
+  "http://127.0.0.1:8787/api/usage?window=5m&rate=7.35"
+```
+
+此时 `conversion.rate_source` 为 `request`，不会冒充 CC Switch 来源；下一次省略 `rate`
+的刷新会重新使用 CC Switch 当前设置。
 
 错误使用统一结构，并返回有用的 4xx 状态：
 
@@ -401,7 +431,9 @@ python -m unittest discover -s tests -v
 
 测试覆盖日期/汇率验证、上海时区边界、包含式结束日期、日期补齐、Token 语义、模型/客户端/
 每日聚合、聚合缓存命中率、5 分钟/1 小时滚动边界、滚动桶零填充、窗口参数验证、HTTP 错误、
-API 健康检查、SQLite 写入拒绝，以及持久启动脚本的 Task Scheduler 配置校验。
+API 健康检查、SQLite 写入拒绝、CC Switch 自动/手动汇率、两种设置键名格式、设置热更新、
+缺失/损坏/不可读设置、零/NaN/越界汇率、上次有效值与默认值回退、显式覆盖优先级，以及持久
+启动脚本的 Task Scheduler 配置校验。
 
 浮动组件的格式化、JSON 解析、四边停靠几何、设置持久化、屏幕丢失恢复和两行回退状态也由
 同一 Python 测试发现流程执行：
@@ -438,6 +470,9 @@ npm install
 python server.py
 npm run test:browser -- http://127.0.0.1:8787
 ```
+
+浏览器回归还会预置旧版 `7.2` 本地值，确认默认请求不再包含 `rate`，并验证页面显示
+CC Switch 来源、显式覆盖请求和“恢复 CC Switch”流程。
 
 浏览器测试会验证两种滚动窗口、默认金额排序、总 Token 排序、排名/占比/进度条切换、缓存指标
 展示、30/60 秒自动刷新、周期切换计时重置、隐藏页暂停/恢复、手机与桌面布局、控制台和网络
