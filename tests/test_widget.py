@@ -12,6 +12,7 @@ WIDGET_SCRIPT = ROOT / "widget" / "widget.ps1"
 WIDGET_MANAGER = ROOT / "widget" / "manage-widget.ps1"
 WIDGET_SUPERVISOR = ROOT / "widget" / "widget-supervisor.ps1"
 LIFECYCLE_COMMON = ROOT / "widget" / "lifecycle-common.ps1"
+HIDDEN_LAUNCHER = ROOT / "widget" / "hidden-launcher.cs"
 
 
 class WidgetCommonTests(unittest.TestCase):
@@ -42,6 +43,7 @@ class WidgetCommonTests(unittest.TestCase):
         manager = WIDGET_MANAGER.read_text(encoding="utf-8")
         supervisor = WIDGET_SUPERVISOR.read_text(encoding="utf-8")
         lifecycle = LIFECYCLE_COMMON.read_text(encoding="utf-8")
+        launcher = HIDDEN_LAUNCHER.read_text(encoding="utf-8")
         self.assertIn("/api/usage?start=$today&end=$today", widget)
         self.assertIn('Width="192"', widget)
         self.assertIn('Height="52"', widget)
@@ -66,6 +68,17 @@ class WidgetCommonTests(unittest.TestCase):
         self.assertIn("Local\\CCSwitchUsageWidgetSupervisor", supervisor)
         self.assertIn("$processName", supervisor)
         self.assertIn('"cc-switch"', lifecycle)
+        self.assertIn("CreateNoWindow = true", launcher)
+        self.assertIn('case "widget":', launcher)
+        self.assertIn('case "supervisor":', launcher)
+        self.assertIn('case "dashboard-start":', launcher)
+        self.assertIn('case "dashboard-run":', launcher)
+        self.assertIn("Compile-HiddenLauncher", manager)
+        self.assertIn("/target:winexe", manager)
+        self.assertIn("visibleConsoleWindowCount", manager)
+        self.assertIn("helperVisibleWindowCount", manager)
+        self.assertIn("visibleWidgetWindowCount", manager)
+        self.assertNotIn('-FilePath "powershell.exe"', widget)
 
     def test_lifecycle_command_contract(self) -> None:
         completed = subprocess.run(
@@ -92,6 +105,9 @@ class WidgetCommonTests(unittest.TestCase):
         self.assertTrue(payload["valid"])
         self.assertEqual(payload["supervisorTaskName"], "CCSwitchUsageWidgetSupervisor")
         self.assertEqual(payload["lifecycleProcessName"], "cc-switch")
+        self.assertEqual(payload["launchMode"], "winexe-create-no-window")
+        self.assertTrue(payload["launcherSourceExists"])
+        self.assertEqual(payload["launcherSubsystem"], 2)
         self.assertEqual(
             payload["lifecycleCommands"],
             ["enable-autofollow", "disable-autofollow", "lifecycle-status"],

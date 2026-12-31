@@ -1,15 +1,42 @@
 ﻿{
     "passed":  true,
-    "timestamp":  "2026-12-27T17:45:03.8767689Z",
+    "timestamp":  "2026-12-31T11:04:27.7428919Z",
     "injectedProcessName":  "ccswprobe",
+    "launcherSubsystem":  2,
+    "scheduledTasks":  [
+                           {
+                               "taskName":  "CCSwitchUsageWidget",
+                               "execute":  "C:\\Users\\xiaoxin\\AppData\\Local\\CCSwitchUsageWidget\\app\\hidden-launcher.exe",
+                               "arguments":  "widget"
+                           },
+                           {
+                               "taskName":  "CCSwitchUsageWidgetSupervisor",
+                               "execute":  "C:\\Users\\xiaoxin\\AppData\\Local\\CCSwitchUsageWidget\\app\\hidden-launcher.exe",
+                               "arguments":  "supervisor"
+                           },
+                           {
+                               "taskName":  "CCSwitchUsageDashboard",
+                               "execute":  "C:\\Users\\xiaoxin\\AppData\\Local\\CCSwitchDashboard\\bin\\hidden-launcher.exe",
+                               "arguments":  "dashboard-run \"C:\\Users\\xiaoxin\\orca\\workspaces\\cc-switch-dashboard\\mobile-usage-dashboard\\manage-dashboard.ps1\" 8787 \"0.0.0.0\""
+                           }
+                       ],
     "realCcSwitchTouched":  false,
-    "isolatedStateRoot":  "C:\\Users\\xiaoxin\\AppData\\Local\\Temp\\ccs-widget-lifecycle-839c8aaaf15d4d3abe07347d326f9b2b",
-    "mutexName":  "Local\\CCSwitchUsageWidgetSupervisorTest-66ccdd840d5b4f7ca14e89201c354083",
-    "firstSupervisorPid":  46612,
+    "isolatedStateRoot":  "C:\\Users\\xiaoxin\\AppData\\Local\\Temp\\ccs-widget-lifecycle-868f0c6ce877446baca49444dcf7f56b",
+    "mutexName":  "Local\\CCSwitchUsageWidgetSupervisorTest-f3b303cb6ee14894b25b649de44b1a81",
+    "firstSupervisorPid":  18220,
+    "childSupervisorPid":  31908,
+    "baselineConsoleWindowCount":  0,
+    "activeConsoleWindowCount":  0,
+    "maxConsoleWindowCount":  0,
     "secondSupervisorExitCode":  0,
     "checks":  {
                    "targetDetected":  true,
                    "supervisorDetached":  true,
+                   "noVisibleLauncherWindow":  true,
+                   "windowsGuiLauncher":  true,
+                   "noNewConsoleWindows":  true,
+                   "zeroVisibleConsoleWindows":  true,
+                   "schedulerActionsUseWinexe":  true,
                    "secondInstanceRejected":  true,
                    "targetCloseDetected":  true
                }

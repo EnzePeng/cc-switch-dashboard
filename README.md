@@ -167,6 +167,12 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass `
 或第二个组件：两个计划任务都使用 `MultipleInstances IgnoreNew`，两个脚本还分别持有
 当前用户级命名互斥量。无需管理员权限。
 
+两个计划任务均通过本机 .NET Framework 编译出的 `hidden-launcher.exe` WinExe 启动，
+子 PowerShell 使用 `CreateNoWindow` 和隐藏窗口样式运行。看板任务也使用同类 WinExe
+启动器，因此自动跟随的生命周期链不会产生 PowerShell、conhost 或终端任务栏窗口。标准
+输出与错误写入 `%LOCALAPPDATA%\CCSwitchUsageWidget\logs\hidden-launcher.*.log`，看板
+启动器写入 `%LOCALAPPDATA%\CCSwitchDashboard\logs`。
+
 正常启动后，完整看板仍为 `http://127.0.0.1:8787`，浮动组件的入口为发布目录中的
 `widget.ps1`。若看板 API 暂时不可用，组件会隐藏启动现有的
 `manage-dashboard.ps1 -Action start`；如果仍无法连接，会在同样的两行空间内显示离线状态，
@@ -241,7 +247,10 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass `
 ```
 
 正常状态会同时报告组件任务、监督器和 `cc-switch.exe` 的实际 PID，并给出
-`following`、`waiting-for-cc-switch`、`disabled` 等跟随状态。
+`following`、`waiting-for-cc-switch`、`disabled` 等跟随状态。状态还报告
+`visibleConsoleWindowCount`、`helperVisibleWindowCount`、`consoleHostProcessCount`
+、`visibleWidgetWindowCount` 和生命周期链进程明细；稳定的无窗口状态应为可见终端和可见
+helper 窗口均为 `0`，可见 WPF 组件窗口为 `1`。
 
 卸载组件任务但保留设置和发布文件：
 
@@ -462,6 +471,9 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass `
 
 结果写入 `verification/widget-lifecycle-result.json`。
 
+该验证同时检查隐藏启动器与子监督器的主窗口句柄均为 `0`，并在目标进程启动/退出前后
+比较系统可见控制台窗口数量，确保注入流程不会新增终端窗口或任务栏条目。
+
 金额/Token 排序使用 Playwright 浏览器测试（Node.js 18 或更高版本）。开发依赖仅用于测试，
 不影响服务运行时：
 
@@ -512,6 +524,7 @@ widget-task.bat           浮动组件安装/启动/状态/停止/卸载入口
 build-widget.bat          浮动组件本地发布入口
 widget/widget.ps1         WPF 浮动窗口、托盘、拖动、停靠和刷新
 widget/widget-common.ps1  格式化、API 解析、设置和屏幕几何
+widget/hidden-launcher.cs WinExe/CreateNoWindow 生命周期启动器
 widget/lifecycle-common.ps1 CC Switch 自动跟随配置与状态机
 widget/widget-supervisor.ps1 隐藏的 CC Switch 生命周期监督器
 widget/manage-widget.ps1  独立 Scheduled Task 与本地发布管理

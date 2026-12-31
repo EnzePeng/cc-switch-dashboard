@@ -1,4 +1,4 @@
-[CmdletBinding()]
+﻿[CmdletBinding()]
 param(
     [ValidateSet("install", "start", "status", "stop", "uninstall", "validate", "run")]
     [string]$Action = "status",
@@ -22,6 +22,9 @@ $RuntimePath = Join-Path $StateRoot "runtime.json"
 $LauncherLogPath = Join-Path $LogRoot "launcher.log"
 $ServerOutPath = Join-Path $LogRoot "server.out.log"
 $ServerErrPath = Join-Path $LogRoot "server.err.log"
+$LauncherSourcePath = Join-Path $ScriptRoot "widget\hidden-launcher.cs"
+$LauncherRoot = Join-Path $StateRoot "bin"
+$HiddenLauncherPath = Join-Path $LauncherRoot "hidden-launcher.exe"
 
 function Initialize-StateDirectories {
     if (-not (Test-Path -LiteralPath $StateRoot)) {
@@ -292,6 +295,7 @@ function Get-DashboardStatus {
         taskSchedulerAncestor = $taskSchedulerAncestor
         taskSchedulerServicePid = $schedulerServicePid
         runtime = $runtime
+        hiddenLauncher = $HiddenLauncherPath
         desktopUrl = "http://127.0.0.1:$Port"
         lanUrls = @(Get-LanUrls)
         logs = [ordered]@{
@@ -376,6 +380,7 @@ function Write-Status {
             taskSchedulerAncestor = [bool]$Status.taskSchedulerAncestor
             taskSchedulerServicePid = if ($null -ne $Status.taskSchedulerServicePid) { [int]$Status.taskSchedulerServicePid } else { $null }
             runtime = $runtimePayload
+            hiddenLauncher = [string]$Status.hiddenLauncher
             desktopUrl = [string]$Status.desktopUrl
             lanUrls = @($Status.lanUrls | ForEach-Object { [string]$_ })
             logs = [ordered]@{
@@ -418,6 +423,7 @@ function Write-Status {
         Write-Host "Listener: none"
     }
     Write-Host "Desktop URL: $($Status.desktopUrl)"
+    Write-Host "Hidden launcher: $($Status.hiddenLauncher)"
     foreach ($url in $Status.lanUrls) {
         Write-Host "LAN URL: $url"
     }
@@ -436,13 +442,54 @@ function Write-Status {
     }
 }
 
+function Compile-DashboardHiddenLauncher {
+    Initialize-StateDirectories
+    if (-not (Test-Path -LiteralPath $LauncherRoot)) {
+        New-Item -ItemType Directory -Path $LauncherRoot -Force | Out-Null
+    }
+    $compilerCandidates = @(
+        (Join-Path $env:WINDIR "Microsoft.NET\Framework64\v4.0.30319\csc.exe"),
+        (Join-Path $env:WINDIR "Microsoft.NET\Framework\v4.0.30319\csc.exe")
+    )
+    $compiler = $compilerCandidates |
+        Where-Object { Test-Path -LiteralPath $_ } |
+        Select-Object -First 1
+    if (-not $compiler) {
+        throw "The .NET Framework C# compiler was not found."
+    }
+    if (-not (Test-Path -LiteralPath $LauncherSourcePath)) {
+        throw "Hidden launcher source was not found at $LauncherSourcePath"
+    }
+    if (
+        (Test-Path -LiteralPath $HiddenLauncherPath) -and
+        (Get-Item -LiteralPath $HiddenLauncherPath).LastWriteTimeUtc -ge
+            (Get-Item -LiteralPath $LauncherSourcePath).LastWriteTimeUtc
+    ) {
+        return $HiddenLauncherPath
+    }
+    $temporaryOutput = "$HiddenLauncherPath.tmp.exe"
+    $arguments = @(
+        "/nologo",
+        "/target:winexe",
+        "/optimize+",
+        "/out:$temporaryOutput",
+        $LauncherSourcePath
+    )
+    $output = & $compiler @arguments 2>&1
+    if ($LASTEXITCODE -ne 0) {
+        throw "Dashboard hidden launcher compilation failed: $($output -join ' ')"
+    }
+    Move-Item -LiteralPath $temporaryOutput -Destination $HiddenLauncherPath -Force
+    return $HiddenLauncherPath
+}
+
 function Install-DashboardTask {
     Initialize-StateDirectories
     $pythonPath = Resolve-PythonExecutable
-    $powershellPath = (Get-Command powershell.exe -CommandType Application | Select-Object -First 1).Source
-    $argument = '-NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -File "{0}" -Action run -Port {1} -BindHost "{2}"' -f `
+    $launcherPath = Compile-DashboardHiddenLauncher
+    $argument = 'dashboard-run "{0}" {1} "{2}"' -f `
         $PSCommandPath, $Port, $BindHost
-    $taskAction = New-ScheduledTaskAction -Execute $powershellPath -Argument $argument
+    $taskAction = New-ScheduledTaskAction -Execute $launcherPath -Argument $argument
     $identity = [System.Security.Principal.WindowsIdentity]::GetCurrent().Name
     $principal = New-ScheduledTaskPrincipal -UserId $identity -LogonType Interactive -RunLevel Limited
     $settings = New-ScheduledTaskSettingsSet `
@@ -461,7 +508,8 @@ function Install-DashboardTask {
         -Description "On-demand user dashboard for local CC Switch usage. No logon trigger." `
         -Force | Out-Null
 
-    Write-LauncherEvent "task_installed user=$identity python=$pythonPath port=$Port"
+    Write-LauncherEvent `
+        "task_installed user=$identity python=$pythonPath port=$Port launcher=$launcherPath"
     $task = Get-ScheduledTask -TaskName $TaskName
     Write-Host "Installed on-demand task: $TaskName"
     Write-Host "User: $identity"
@@ -639,6 +687,7 @@ function Invoke-DashboardRunner {
 
 function Invoke-Validation {
     $pythonPath = Resolve-PythonExecutable
+    $launcherPath = Compile-DashboardHiddenLauncher
     $result = [ordered]@{
         valid = $true
         taskName = $TaskName
@@ -647,6 +696,9 @@ function Invoke-Validation {
         pythonExecutable = $pythonPath
         port = $Port
         bindHost = $BindHost
+        hiddenLauncher = $launcherPath
+        hiddenLauncherExists = (Test-Path -LiteralPath $launcherPath)
+        noWindowTaskAction = $true
         automaticTrigger = $false
         launchType = "on-demand-current-user-interactive"
         scheduledTaskCmdlets = [bool](

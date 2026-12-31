@@ -17,9 +17,8 @@ $script:LogRoot = Join-Path $script:StateRoot "logs"
 $script:SettingsPath = Join-Path $script:StateRoot "settings.json"
 $script:RuntimePath = Join-Path $script:StateRoot "runtime.json"
 $script:WidgetLogPath = Join-Path $script:LogRoot "widget.log"
-$script:DashboardStartOutLog = Join-Path $script:LogRoot "dashboard-start.out.log"
-$script:DashboardStartErrLog = Join-Path $script:LogRoot "dashboard-start.err.log"
 $script:ManifestPath = Join-Path $script:WidgetRoot "manifest.json"
+$script:HiddenLauncherPath = Join-Path $script:WidgetRoot "hidden-launcher.exe"
 
 $script:Window = $null
 $script:Application = $null
@@ -503,19 +502,18 @@ function Start-DashboardDurably {
     }
     try {
         Initialize-WidgetDirectories
-        Rotate-WidgetLog -Path $script:DashboardStartOutLog
-        Rotate-WidgetLog -Path $script:DashboardStartErrLog
-        $escapedManagerPath = $managerPath.Replace('"', '""')
-        $arguments = (
-            '-NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass ' +
-            "-File `"$escapedManagerPath`" -Action start"
-        )
-        Start-Process `
-            -FilePath "powershell.exe" `
-            -ArgumentList $arguments `
-            -WindowStyle Hidden `
-            -RedirectStandardOutput $script:DashboardStartOutLog `
-            -RedirectStandardError $script:DashboardStartErrLog | Out-Null
+        if (-not (Test-Path -LiteralPath $script:HiddenLauncherPath)) {
+            throw "Hidden launcher was not found at $script:HiddenLauncherPath"
+        }
+        $escapedManagerPath = $managerPath.Replace('"', '\"')
+        $startInfo = New-Object System.Diagnostics.ProcessStartInfo
+        $startInfo.FileName = $script:HiddenLauncherPath
+        $startInfo.Arguments = "dashboard-start `"$escapedManagerPath`""
+        $startInfo.WorkingDirectory = $script:WidgetRoot
+        $startInfo.UseShellExecute = $false
+        $startInfo.CreateNoWindow = $true
+        $startInfo.WindowStyle = [System.Diagnostics.ProcessWindowStyle]::Hidden
+        [System.Diagnostics.Process]::Start($startInfo) | Out-Null
         $script:LastLauncherAttemptAt = $now
         Write-WidgetLog -Level "info" -Message "dashboard_start_requested manager=$managerPath"
         return $true

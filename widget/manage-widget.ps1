@@ -42,10 +42,13 @@ $WidgetSourcePath = Join-Path $SourceRoot "widget.ps1"
 $CommonSourcePath = Join-Path $SourceRoot "widget-common.ps1"
 $LifecycleCommonSourcePath = Join-Path $SourceRoot "lifecycle-common.ps1"
 $SupervisorSourcePath = Join-Path $SourceRoot "widget-supervisor.ps1"
+$LauncherSourcePath = Join-Path $SourceRoot "hidden-launcher.cs"
 $WidgetPackagePath = Join-Path $PackageRoot "widget.ps1"
 $CommonPackagePath = Join-Path $PackageRoot "widget-common.ps1"
 $LifecycleCommonPackagePath = Join-Path $PackageRoot "lifecycle-common.ps1"
 $SupervisorPackagePath = Join-Path $PackageRoot "widget-supervisor.ps1"
+$LauncherPackagePath = Join-Path $PackageRoot "hidden-launcher.exe"
+$DashboardLauncherPath = Join-Path $env:LOCALAPPDATA "CCSwitchDashboard\bin\hidden-launcher.exe"
 $ManifestPath = Join-Path $PackageRoot "manifest.json"
 $DashboardManagerPath = Join-Path $RepositoryRoot "manage-dashboard.ps1"
 
@@ -98,6 +101,42 @@ function Assert-PowerShellSyntax {
     }
 }
 
+function Compile-HiddenLauncher {
+    $compilerCandidates = @(
+        (Join-Path $env:WINDIR "Microsoft.NET\Framework64\v4.0.30319\csc.exe"),
+        (Join-Path $env:WINDIR "Microsoft.NET\Framework\v4.0.30319\csc.exe")
+    )
+    $compiler = $compilerCandidates |
+        Where-Object { Test-Path -LiteralPath $_ } |
+        Select-Object -First 1
+    if (-not $compiler) {
+        throw "The .NET Framework C# compiler was not found."
+    }
+    if (-not (Test-Path -LiteralPath $LauncherSourcePath)) {
+        throw "Hidden launcher source was not found at $LauncherSourcePath"
+    }
+    if (
+        (Test-Path -LiteralPath $LauncherPackagePath) -and
+        (Get-Item -LiteralPath $LauncherPackagePath).LastWriteTimeUtc -ge
+            (Get-Item -LiteralPath $LauncherSourcePath).LastWriteTimeUtc
+    ) {
+        return
+    }
+    $temporaryOutput = "$LauncherPackagePath.tmp.exe"
+    $arguments = @(
+        "/nologo",
+        "/target:winexe",
+        "/optimize+",
+        "/out:$temporaryOutput",
+        $LauncherSourcePath
+    )
+    $output = & $compiler @arguments 2>&1
+    if ($LASTEXITCODE -ne 0) {
+        throw "Hidden launcher compilation failed: $($output -join ' ')"
+    }
+    Move-Item -LiteralPath $temporaryOutput -Destination $LauncherPackagePath -Force
+}
+
 function Publish-WidgetPackage {
     Initialize-ManagerDirectories
     Assert-PowerShellSyntax -Path $WidgetSourcePath
@@ -114,6 +153,7 @@ function Publish-WidgetPackage {
     Copy-Item -LiteralPath $CommonSourcePath -Destination $CommonPackagePath -Force
     Copy-Item -LiteralPath $LifecycleCommonSourcePath -Destination $LifecycleCommonPackagePath -Force
     Copy-Item -LiteralPath $SupervisorSourcePath -Destination $SupervisorPackagePath -Force
+    Compile-HiddenLauncher
 
     $manifest = [ordered]@{
         name = "CCSwitchUsageWidget"
@@ -125,6 +165,7 @@ function Publish-WidgetPackage {
         entryPoint = $WidgetPackagePath
         supervisorEntryPoint = $SupervisorPackagePath
         lifecycleCommon = $LifecycleCommonPackagePath
+        launcher = $LauncherPackagePath
     }
     $temporaryManifest = "$ManifestPath.tmp"
     $manifest | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath $temporaryManifest -Encoding UTF8
@@ -136,6 +177,7 @@ function Publish-WidgetPackage {
         entryPoint = $WidgetPackagePath
         supervisorEntryPoint = $SupervisorPackagePath
         lifecycleCommon = $LifecycleCommonPackagePath
+        launcher = $LauncherPackagePath
         manifest = $ManifestPath
         dashboardManagerPath = $DashboardManagerPath
         publishedAt = $manifest.publishedAt
@@ -148,6 +190,7 @@ function Ensure-WidgetPackage {
         -not (Test-Path -LiteralPath $CommonPackagePath) -or
         -not (Test-Path -LiteralPath $LifecycleCommonPackagePath) -or
         -not (Test-Path -LiteralPath $SupervisorPackagePath) -or
+        -not (Test-Path -LiteralPath $LauncherPackagePath) -or
         -not (Test-Path -LiteralPath $ManifestPath)
     ) {
         return Publish-WidgetPackage
@@ -332,6 +375,197 @@ function Get-WidgetWindowInspection {
     }
 }
 
+function Get-VisibleConsoleWindows {
+    $windows = New-Object System.Collections.ArrayList
+    [CcsWidgetManagerNative.Native]::EnumWindows(
+        {
+            param($handle, $parameter)
+            if (-not [CcsWidgetManagerNative.Native]::IsWindowVisible($handle)) {
+                return $true
+            }
+            $classBuffer = New-Object System.Text.StringBuilder 256
+            $titleBuffer = New-Object System.Text.StringBuilder 512
+            [CcsWidgetManagerNative.Native]::GetClassName(
+                $handle,
+                $classBuffer,
+                $classBuffer.Capacity
+            ) | Out-Null
+            [CcsWidgetManagerNative.Native]::GetWindowText(
+                $handle,
+                $titleBuffer,
+                $titleBuffer.Capacity
+            ) | Out-Null
+            $className = $classBuffer.ToString()
+            if ($className -match "^(CASCADIA_HOSTING_WINDOW_CLASS|ConsoleWindowClass)$") {
+                [uint32]$ownerPid = 0
+                [CcsWidgetManagerNative.Native]::GetWindowThreadProcessId(
+                    $handle,
+                    [ref]$ownerPid
+                ) | Out-Null
+                $windows.Add([pscustomobject][ordered]@{
+                    handle = $handle.ToInt64()
+                    processId = [int]$ownerPid
+                    className = $className
+                    title = $titleBuffer.ToString()
+                }) | Out-Null
+            }
+            return $true
+        },
+        [IntPtr]::Zero
+    ) | Out-Null
+    return @($windows)
+}
+
+function Get-PeSubsystem {
+    param([string]$Path)
+
+    $stream = [IO.File]::Open(
+        $Path,
+        [IO.FileMode]::Open,
+        [IO.FileAccess]::Read,
+        [IO.FileShare]::ReadWrite
+    )
+    try {
+        $reader = New-Object IO.BinaryReader($stream)
+        try {
+            if ($reader.ReadUInt16() -ne 0x5A4D) {
+                return $null
+            }
+            $stream.Position = 0x3C
+            $peOffset = $reader.ReadInt32()
+            $stream.Position = $peOffset
+            if ($reader.ReadUInt32() -ne 0x00004550) {
+                return $null
+            }
+            $stream.Position = $peOffset + 24 + 68
+            return $reader.ReadUInt16()
+        } finally {
+            $reader.Dispose()
+        }
+    } finally {
+        $stream.Dispose()
+    }
+}
+
+function Get-LifecycleChainInspection {
+    $allProcesses = @(Get-CimInstance Win32_Process -ErrorAction SilentlyContinue)
+    $chain = New-Object System.Collections.ArrayList
+    foreach ($process in $allProcesses) {
+        if (-not $process.CommandLine) {
+            continue
+        }
+        $role = $null
+        if (
+            $process.Name -eq "hidden-launcher.exe" -and
+            $process.CommandLine.IndexOf(
+                $DashboardLauncherPath,
+                [StringComparison]::OrdinalIgnoreCase
+            ) -ge 0 -and
+            $process.CommandLine -match "\sdashboard-run(\s|$)"
+        ) {
+            $role = "dashboard-launcher"
+        } elseif (
+            $process.Name -eq "hidden-launcher.exe" -and
+            $process.CommandLine.IndexOf(
+                $LauncherPackagePath,
+                [StringComparison]::OrdinalIgnoreCase
+            ) -ge 0
+        ) {
+            if ($process.CommandLine -match "\ssupervisor(\s|$)") {
+                $role = "supervisor-launcher"
+            } elseif ($process.CommandLine -match "\swidget(\s|$)") {
+                $role = "widget-launcher"
+            } elseif ($process.CommandLine -match "\sdashboard-start(\s|$)") {
+                $role = "dashboard-start-launcher"
+            } else {
+                $role = "lifecycle-launcher"
+            }
+        } elseif (
+            $process.Name -eq "powershell.exe" -and
+            $process.CommandLine.IndexOf(
+                $SupervisorPackagePath,
+                [StringComparison]::OrdinalIgnoreCase
+            ) -ge 0
+        ) {
+            $role = "supervisor"
+        } elseif (
+            $process.Name -eq "powershell.exe" -and
+            $process.CommandLine.IndexOf(
+                $WidgetPackagePath,
+                [StringComparison]::OrdinalIgnoreCase
+            ) -ge 0
+        ) {
+            $role = "widget-host"
+        } elseif (
+            $process.Name -eq "powershell.exe" -and
+            $process.CommandLine.IndexOf(
+                $DashboardManagerPath,
+                [StringComparison]::OrdinalIgnoreCase
+            ) -ge 0 -and
+            $process.CommandLine -match "-Action\s+(run|start)"
+        ) {
+            $role = "dashboard-runner"
+        }
+        if (-not $role) {
+            continue
+        }
+        $mainWindow = Get-Process -Id ([int]$process.ProcessId) -ErrorAction SilentlyContinue
+        $mainHandle = if ($mainWindow) { $mainWindow.MainWindowHandle } else { [IntPtr]::Zero }
+        $mainVisible = [bool](
+            $mainHandle -ne [IntPtr]::Zero -and
+            [CcsWidgetManagerNative.Native]::IsWindowVisible($mainHandle)
+        )
+        $chain.Add([pscustomobject][ordered]@{
+            processId = [int]$process.ProcessId
+            parentProcessId = [int]$process.ParentProcessId
+            name = [string]$process.Name
+            role = $role
+            mainWindowHandle = $mainHandle.ToInt64()
+            mainWindowVisible = $mainVisible
+            commandLine = [string]$process.CommandLine
+        }) | Out-Null
+    }
+
+    $baseIds = @($chain | ForEach-Object { $_.processId })
+    foreach ($conhost in @($allProcesses | Where-Object {
+        $_.Name -eq "conhost.exe" -and $_.ParentProcessId -in $baseIds
+    })) {
+        $chain.Add([pscustomobject][ordered]@{
+            processId = [int]$conhost.ProcessId
+            parentProcessId = [int]$conhost.ParentProcessId
+            name = [string]$conhost.Name
+            role = "console-host"
+            mainWindowHandle = [int64]0
+            mainWindowVisible = $false
+            commandLine = [string]$conhost.CommandLine
+        }) | Out-Null
+    }
+
+    $visibleConsoleWindows = @(Get-VisibleConsoleWindows)
+    $widgetRuntime = Get-WidgetRuntimeState
+    $widgetWindow = Get-WidgetWindowInspection -Runtime $widgetRuntime
+    $launcherSubsystem = Get-PeSubsystem -Path $LauncherPackagePath
+    $helperVisibleWindowCount = @(
+        $chain | Where-Object {
+            $_.role -ne "widget-host" -and $_.mainWindowVisible
+        }
+    ).Count
+    return [pscustomobject][ordered]@{
+        processes = @($chain)
+        processCount = $chain.Count
+        consoleHostProcessCount = @($chain | Where-Object { $_.role -eq "console-host" }).Count
+        helperVisibleWindowCount = $helperVisibleWindowCount
+        visibleConsoleWindowCount = $visibleConsoleWindows.Count
+        visibleConsoleWindows = $visibleConsoleWindows
+        visibleWidgetWindowCount = if ($widgetWindow -and $widgetWindow.visible) { 1 } else { 0 }
+        launcher = $LauncherPackagePath
+        launchMode = "winexe-create-no-window"
+        launcherSubsystem = $launcherSubsystem
+        windowsGuiSubsystem = $launcherSubsystem -eq 2
+        createNoWindow = $true
+    }
+}
+
 function Get-SupervisorStatus {
     $settings = Get-LifecycleSettingsState
     $targetProcesses = @(Get-TargetProcesses -ProcessName $settings.ProcessName)
@@ -390,6 +624,7 @@ function Get-SupervisorStatus {
     } else {
         "waiting-for-cc-switch"
     }
+    $chain = Get-LifecycleChainInspection
     return [pscustomobject][ordered]@{
         status = $status
         taskName = $SupervisorTaskName
@@ -422,6 +657,7 @@ function Get-SupervisorStatus {
         followState = $followState
         recommendedAction = $action
         runtime = $runtime
+        lifecycleChain = $chain
     }
 }
 
@@ -594,6 +830,18 @@ function Write-WidgetStatus {
                     followState = [string]$Status.lifecycle.followState
                     recommendedAction = [string]$Status.lifecycle.recommendedAction
                     runtime = $Status.lifecycle.runtime
+                    launcher = [string]$Status.lifecycle.lifecycleChain.launcher
+                    launchMode = [string]$Status.lifecycle.lifecycleChain.launchMode
+                    launcherSubsystem = [int]$Status.lifecycle.lifecycleChain.launcherSubsystem
+                    windowsGuiSubsystem = [bool]$Status.lifecycle.lifecycleChain.windowsGuiSubsystem
+                    createNoWindow = [bool]$Status.lifecycle.lifecycleChain.createNoWindow
+                    lifecycleProcessCount = [int]$Status.lifecycle.lifecycleChain.processCount
+                    consoleHostProcessCount = [int]$Status.lifecycle.lifecycleChain.consoleHostProcessCount
+                    helperVisibleWindowCount = [int]$Status.lifecycle.lifecycleChain.helperVisibleWindowCount
+                    visibleConsoleWindowCount = [int]$Status.lifecycle.lifecycleChain.visibleConsoleWindowCount
+                    visibleWidgetWindowCount = [int]$Status.lifecycle.lifecycleChain.visibleWidgetWindowCount
+                    visibleConsoleWindows = @($Status.lifecycle.lifecycleChain.visibleConsoleWindows)
+                    lifecycleProcesses = @($Status.lifecycle.lifecycleChain.processes)
                 }
             } else {
                 $null
@@ -650,6 +898,23 @@ function Write-WidgetStatus {
         Write-Host "Target process: $($Status.lifecycle.targetProcessName)"
         Write-Host "Target processes: $($Status.lifecycle.targetProcesses.Count)"
         Write-Host "Widget process count: $($Status.lifecycle.widgetProcessCount)"
+        Write-Host (
+            "Visible console windows: " +
+            "$($Status.lifecycle.lifecycleChain.visibleConsoleWindowCount)"
+        )
+        Write-Host (
+            "Visible helper windows: " +
+            "$($Status.lifecycle.lifecycleChain.helperVisibleWindowCount)"
+        )
+        Write-Host (
+            "Visible widget windows: " +
+            "$($Status.lifecycle.lifecycleChain.visibleWidgetWindowCount)"
+        )
+        Write-Host (
+            "Lifecycle console-host processes: " +
+            "$($Status.lifecycle.lifecycleChain.consoleHostProcessCount)"
+        )
+        Write-Host "Launcher create-no-window: $($Status.lifecycle.lifecycleChain.createNoWindow)"
         if ($Status.lifecycle.process) {
             Write-Host "Supervisor PID: $($Status.lifecycle.process.processId)"
             Write-Host (
@@ -664,12 +929,9 @@ function Write-WidgetStatus {
 
 function Register-WidgetTask {
     Publish-WidgetPackage | Out-Null
-    $powerShellPath = (Get-Command powershell.exe -CommandType Application | Select-Object -First 1).Source
-    $arguments = (
-        '-NoProfile -STA -NonInteractive -WindowStyle Hidden ' +
-        "-ExecutionPolicy Bypass -File `"$WidgetPackagePath`" -TaskHost"
-    )
-    $taskAction = New-ScheduledTaskAction -Execute $powerShellPath -Argument $arguments
+    $taskAction = New-ScheduledTaskAction `
+        -Execute $LauncherPackagePath `
+        -Argument "widget"
     $identity = [System.Security.Principal.WindowsIdentity]::GetCurrent().Name
     $principal = New-ScheduledTaskPrincipal `
         -UserId $identity `
@@ -689,19 +951,16 @@ function Register-WidgetTask {
         -Settings $settings `
         -Description "Always-on-top local CC Switch usage widget. Separate from CCSwitchUsageDashboard." `
         -Force | Out-Null
-    Write-ManagerLog "widget_task_registered entry=$WidgetPackagePath"
+    Write-ManagerLog "widget_task_registered launcher=$LauncherPackagePath entry=$WidgetPackagePath"
 }
 
 function Register-SupervisorTask {
     param([switch]$StartNow)
 
     Publish-WidgetPackage | Out-Null
-    $powerShellPath = (Get-Command powershell.exe -CommandType Application | Select-Object -First 1).Source
-    $arguments = (
-        '-NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass ' +
-        "-File `"$SupervisorPackagePath`" -TaskHost"
-    )
-    $taskAction = New-ScheduledTaskAction -Execute $powerShellPath -Argument $arguments
+    $taskAction = New-ScheduledTaskAction `
+        -Execute $LauncherPackagePath `
+        -Argument "supervisor"
     $identity = [System.Security.Principal.WindowsIdentity]::GetCurrent().Name
     $principal = New-ScheduledTaskPrincipal `
         -UserId $identity `
@@ -723,7 +982,7 @@ function Register-SupervisorTask {
         -Settings $settings `
         -Description "Hidden per-user CC Switch desktop lifecycle supervisor." `
         -Force | Out-Null
-    Write-ManagerLog "supervisor_task_registered entry=$SupervisorPackagePath"
+    Write-ManagerLog "supervisor_task_registered launcher=$LauncherPackagePath entry=$SupervisorPackagePath"
     if ($StartNow) {
         Start-SupervisorTask | Out-Null
     }
@@ -1007,6 +1266,18 @@ function Write-LifecycleStatus {
             followState = [string]$lifecycle.followState
             recommendedAction = [string]$lifecycle.recommendedAction
             runtime = $lifecycle.runtime
+            launcher = [string]$lifecycle.lifecycleChain.launcher
+            launchMode = [string]$lifecycle.lifecycleChain.launchMode
+            launcherSubsystem = [int]$lifecycle.lifecycleChain.launcherSubsystem
+            windowsGuiSubsystem = [bool]$lifecycle.lifecycleChain.windowsGuiSubsystem
+            createNoWindow = [bool]$lifecycle.lifecycleChain.createNoWindow
+            lifecycleProcessCount = [int]$lifecycle.lifecycleChain.processCount
+            consoleHostProcessCount = [int]$lifecycle.lifecycleChain.consoleHostProcessCount
+            helperVisibleWindowCount = [int]$lifecycle.lifecycleChain.helperVisibleWindowCount
+            visibleConsoleWindowCount = [int]$lifecycle.lifecycleChain.visibleConsoleWindowCount
+            visibleWidgetWindowCount = [int]$lifecycle.lifecycleChain.visibleWidgetWindowCount
+            visibleConsoleWindows = @($lifecycle.lifecycleChain.visibleConsoleWindows)
+            lifecycleProcesses = @($lifecycle.lifecycleChain.processes)
         }
         $payload | ConvertTo-Json -Depth 8
         return
@@ -1021,6 +1292,12 @@ function Write-LifecycleStatus {
     Write-Host "Widget task running: $($lifecycle.widgetTaskRunning)"
     Write-Host "Follow state: $($lifecycle.followState)"
     Write-Host "Recommended action: $($lifecycle.recommendedAction)"
+    Write-Host "Launcher mode: $($lifecycle.lifecycleChain.launchMode)"
+    Write-Host "Launcher subsystem: $($lifecycle.lifecycleChain.launcherSubsystem)"
+    Write-Host "Visible console windows: $($lifecycle.lifecycleChain.visibleConsoleWindowCount)"
+    Write-Host "Visible helper windows: $($lifecycle.lifecycleChain.helperVisibleWindowCount)"
+    Write-Host "Visible widget windows: $($lifecycle.lifecycleChain.visibleWidgetWindowCount)"
+    Write-Host "Console-host processes: $($lifecycle.lifecycleChain.consoleHostProcessCount)"
 }
 
 function Invoke-WidgetValidation {
@@ -1040,6 +1317,15 @@ function Invoke-WidgetValidation {
         widgetSource = $WidgetSourcePath
         supervisorSource = $SupervisorSourcePath
         lifecycleCommonSource = $LifecycleCommonSourcePath
+        launcherSource = $LauncherSourcePath
+        launcherSourceExists = (Test-Path -LiteralPath $LauncherSourcePath)
+        launcherPackage = $LauncherPackagePath
+        launchMode = "winexe-create-no-window"
+        launcherSubsystem = if (Test-Path -LiteralPath $LauncherPackagePath) {
+            Get-PeSubsystem -Path $LauncherPackagePath
+        } else {
+            $null
+        }
         dashboardManager = $DashboardManagerPath
         dashboardManagerExists = (Test-Path -LiteralPath $DashboardManagerPath)
         scheduledTaskCmdlets = [bool](
@@ -1079,9 +1365,12 @@ function Set-WidgetTaskAutostart {
 Add-Type -TypeDefinition @"
 using System;
 using System.Runtime.InteropServices;
+using System.Text;
 
 namespace CcsWidgetManagerNative {
     public static class Native {
+        public delegate bool EnumWindowsProc(IntPtr hWnd, IntPtr lParam);
+
         [StructLayout(LayoutKind.Sequential)]
         public struct RECT {
             public int Left;
@@ -1101,6 +1390,18 @@ namespace CcsWidgetManagerNative {
 
         [DllImport("user32.dll")]
         public static extern int GetWindowLong(IntPtr hWnd, int nIndex);
+
+        [DllImport("user32.dll")]
+        public static extern bool EnumWindows(EnumWindowsProc callback, IntPtr lParam);
+
+        [DllImport("user32.dll")]
+        public static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint processId);
+
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+        public static extern int GetClassName(IntPtr hWnd, StringBuilder text, int count);
+
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+        public static extern int GetWindowText(IntPtr hWnd, StringBuilder text, int count);
     }
 }
 "@

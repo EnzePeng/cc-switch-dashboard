@@ -38,9 +38,11 @@ class LauncherScriptTests(unittest.TestCase):
         self.assertEqual(payload["taskName"], "CCSwitchUsageDashboard")
         self.assertEqual(payload["port"], 8787)
         self.assertFalse(payload["automaticTrigger"])
+        self.assertTrue(payload["noWindowTaskAction"])
         self.assertTrue(payload["scheduledTaskCmdlets"])
         self.assertTrue(Path(payload["serverScript"]).is_file())
         self.assertTrue(Path(payload["pythonExecutable"]).is_file())
+        self.assertTrue(Path(payload["hiddenLauncher"]).is_file())
 
     def test_launcher_uses_on_demand_task_without_logon_trigger(self) -> None:
         script = MANAGER.read_text(encoding="utf-8")
@@ -52,6 +54,8 @@ class LauncherScriptTests(unittest.TestCase):
         self.assertIn("Stop-ScheduledTask", script)
         self.assertIn("Unregister-ScheduledTask", script)
         self.assertIn("MultipleInstances IgnoreNew", script)
+        self.assertIn("Compile-DashboardHiddenLauncher", script)
+        self.assertIn('dashboard-run "{0}"', script)
         self.assertNotIn("New-ScheduledTaskTrigger", script)
         self.assertIn("manage-dashboard.ps1", wrapper)
 
