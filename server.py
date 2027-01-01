@@ -55,6 +55,80 @@ ROLLING_WINDOWS = {
         "auto_refresh_seconds": 60,
     },
 }
+MAX_ROLLING_MINUTES = 1440
+ROLLING_MINUTE_PATTERN = re.compile(r"^(\d{1,4})m$")
+ROLLING_BUCKET_CHOICES = (30, 60, 120, 300, 600, 900, 1800, 3600)
+MODEL_FAMILY_VALUES = ("ds", "claude", "gpt", "grok", "gemini")
+MODEL_FAMILY_ALIASES = {
+    "deepseek": "ds",
+    "xai": "grok",
+    "x-ai": "grok",
+    "google": "gemini",
+}
+
+
+def normalize_model_families(values: Optional[Sequence[str]]) -> Tuple[str, ...]:
+    """Parse a comma-separated (or repeated) family filter into canonical order."""
+    selected = set()
+    for raw in values or ():
+        for part in str(raw).split(","):
+            text = part.strip().lower()
+            if text in ("", "all", "any"):
+                continue
+            text = MODEL_FAMILY_ALIASES.get(text, text)
+            if text not in MODEL_FAMILY_VALUES:
+                supported = "、".join(MODEL_FAMILY_VALUES)
+                raise ApiValidationError(
+                    "invalid_family",
+                    f"不支持的模型家族筛选，可选值为 {supported}（逗号分隔可多选，或 all 表示全部）。",
+                )
+            selected.add(text)
+    return tuple(value for value in MODEL_FAMILY_VALUES if value in selected)
+
+
+def _custom_rolling_window(minutes: int) -> Dict[str, Any]:
+    duration_seconds = minutes * 60
+    bucket_seconds = next(
+        (
+            candidate
+            for candidate in ROLLING_BUCKET_CHOICES
+            if duration_seconds / candidate <= 24
+        ),
+        ROLLING_BUCKET_CHOICES[-1],
+    )
+    if minutes <= 10:
+        auto_refresh_seconds = 30
+    elif minutes <= 60:
+        auto_refresh_seconds = 60
+    else:
+        auto_refresh_seconds = 300
+    return {
+        "label": f"最近 {minutes} 分钟",
+        "duration_seconds": duration_seconds,
+        "bucket_seconds": bucket_seconds,
+        "auto_refresh_seconds": auto_refresh_seconds,
+    }
+
+
+def resolve_rolling_window(window_key: str) -> Optional[Dict[str, Any]]:
+    preset = ROLLING_WINDOWS.get(window_key)
+    if preset is not None:
+        return preset
+    match = ROLLING_MINUTE_PATTERN.match(window_key or "")
+    if not match:
+        return None
+    minutes = int(match.group(1))
+    if minutes < 1 or minutes > MAX_ROLLING_MINUTES:
+        return None
+    return _custom_rolling_window(minutes)
+
+
+def _rolling_granularity_label(bucket_seconds: int) -> str:
+    if bucket_seconds < 60:
+        return f"{bucket_seconds} 秒"
+    if bucket_seconds < 3600:
+        return f"{bucket_seconds // 60} 分钟"
+    return f"{bucket_seconds // 3600} 小时"
 DATE_PATTERN = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 FRONTEND_DIR = Path(__file__).resolve().parent / "frontend"
 
@@ -96,6 +170,7 @@ class UsageRequest:
     end_date: Optional[date] = None
     window: Optional[str] = None
     rate_explicit: bool = False
+    families: Tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -495,6 +570,13 @@ def parse_usage_request(
         "美元兑人民币汇率",
         required=False,
     )
+    family_text = _single_query_value(
+        params,
+        "family",
+        "模型家族筛选",
+        required=False,
+    )
+    families = normalize_model_families([family_text] if family_text is not None else [])
 
     if window_text is not None:
         if "start" in params or "end" in params:
@@ -502,17 +584,18 @@ def parse_usage_request(
                 "conflicting_parameters",
                 "window 不能与 start 或 end 日历参数同时使用。",
             )
-        if window_text not in ROLLING_WINDOWS:
+        if resolve_rolling_window(window_text) is None:
             supported = "、".join(ROLLING_WINDOWS)
             raise ApiValidationError(
                 "invalid_window",
-                f"不支持的滚动窗口，可选值为 {supported}。",
+                f"不支持的滚动窗口，可选值为 {supported}，或 1 到 {MAX_ROLLING_MINUTES} 分钟的分钟数加 m（例如 15m）。",
             )
         return UsageRequest(
             mode="rolling",
             rate=parse_rate(rate_text, default_rate=default_rate),
             window=window_text,
             rate_explicit=rate_text is not None,
+            families=families,
         )
 
     start_text = _single_query_value(params, "start", "开始日期")
@@ -524,6 +607,7 @@ def parse_usage_request(
         start_date=start_date,
         end_date=end_date,
         rate_explicit=rate_text is not None,
+        families=families,
     )
 
 
@@ -634,11 +718,34 @@ WITH ranged AS (
         CASE
             WHEN input_token_semantics = 1 THEN input_tokens
             ELSE input_tokens + cache_read_tokens + cache_creation_tokens
-        END AS normalized_input_tokens
+        END AS normalized_input_tokens,
+        CASE
+            WHEN lower(COALESCE(model, '')) LIKE '%claude%' THEN 'claude'
+            WHEN lower(COALESCE(model, '')) LIKE '%deepseek%'
+                OR lower(COALESCE(model, '')) = 'ds'
+                OR lower(COALESCE(model, '')) LIKE 'ds-%'
+                OR lower(COALESCE(model, '')) LIKE 'ds\_%' ESCAPE '\\'
+                THEN 'ds'
+            WHEN lower(COALESCE(model, '')) LIKE '%gpt%'
+                OR lower(COALESCE(model, '')) LIKE '%codex%'
+                OR lower(COALESCE(model, '')) LIKE '%chatgpt%'
+                OR lower(COALESCE(model, '')) LIKE '%openai%'
+                THEN 'gpt'
+            WHEN lower(COALESCE(model, '')) LIKE '%grok%' THEN 'grok'
+            WHEN lower(COALESCE(model, '')) LIKE '%gemini%' THEN 'gemini'
+            ELSE NULL
+        END AS model_family
     FROM proxy_request_logs
     WHERE created_at >= ? AND created_at < ?
 )
 """
+
+
+def _family_filter_clause(families: Optional[Sequence[str]]) -> Tuple[str, Tuple[Any, ...]]:
+    if not families:
+        return "", ()
+    placeholders = ", ".join("?" for _ in families)
+    return f" WHERE model_family IN ({placeholders})", tuple(families)
 
 
 def _query_summary_aggregates(
@@ -646,7 +753,10 @@ def _query_summary_aggregates(
     start_epoch: int,
     end_epoch: int,
     rate: Decimal,
+    families: Optional[Sequence[str]] = None,
 ) -> Tuple[Dict[str, Any], Decimal, List[Dict[str, Any]], List[Dict[str, Any]], sqlite3.Row]:
+    where_sql, family_params = _family_filter_clause(families)
+    base_params = (start_epoch, end_epoch) + family_params
     totals_row = connection.execute(
         USAGE_CTE
         + """
@@ -661,8 +771,9 @@ def _query_summary_aggregates(
             COALESCE(SUM(cost_usd), 0) AS cost_usd,
             MAX(created_at) AS latest_request_at
         FROM ranged
-        """,
-        (start_epoch, end_epoch),
+        """
+        + where_sql,
+        base_params,
     ).fetchone()
 
     total_cost = _decimal(totals_row["cost_usd"])
@@ -683,10 +794,13 @@ def _query_summary_aggregates(
             COALESCE(SUM(cache_creation_tokens), 0) AS cache_creation_tokens,
             COALESCE(SUM(cost_usd), 0) AS cost_usd
         FROM ranged
+        """
+        + where_sql
+        + """
         GROUP BY model
         ORDER BY cost_usd DESC, request_count DESC, model COLLATE NOCASE
         """,
-        (start_epoch, end_epoch),
+        base_params,
     ).fetchall()
     by_model = [
         {"model": row["model"], **_bucket_from_row(row, rate, total_cost)}
@@ -707,10 +821,13 @@ def _query_summary_aggregates(
             COALESCE(SUM(cache_creation_tokens), 0) AS cache_creation_tokens,
             COALESCE(SUM(cost_usd), 0) AS cost_usd
         FROM ranged
+        """
+        + where_sql
+        + """
         GROUP BY app_type
         ORDER BY cost_usd DESC, request_count DESC, app_type COLLATE NOCASE
         """,
-        (start_epoch, end_epoch),
+        base_params,
     ).fetchall()
     by_app_type = [
         {"app_type": row["app_type"], **_bucket_from_row(row, rate, total_cost)}
@@ -743,8 +860,11 @@ def aggregate_usage(
     end_date: date,
     rate: Decimal,
     generated_at: Optional[datetime] = None,
+    families: Optional[Sequence[str]] = None,
 ) -> Dict[str, Any]:
     start_epoch, end_epoch = date_epochs(start_date, end_date)
+    where_sql, family_params = _family_filter_clause(families)
+    base_params = (start_epoch, end_epoch) + family_params
     connection = connect_readonly(db_path)
     try:
         totals, total_cost, by_model, by_app_type, totals_row = _query_summary_aggregates(
@@ -752,6 +872,7 @@ def aggregate_usage(
             start_epoch,
             end_epoch,
             rate,
+            families=families,
         )
 
         daily_rows = connection.execute(
@@ -768,10 +889,13 @@ def aggregate_usage(
                 COALESCE(SUM(cache_creation_tokens), 0) AS cache_creation_tokens,
                 COALESCE(SUM(cost_usd), 0) AS cost_usd
             FROM ranged
+            """
+            + where_sql
+            + """
             GROUP BY usage_date
             ORDER BY usage_date ASC
             """,
-            (start_epoch, end_epoch),
+            base_params,
         ).fetchall()
 
         daily_by_date = {
@@ -813,6 +937,7 @@ def aggregate_usage(
                 "usd_to_cny": float(rate),
                 "estimated": True,
             },
+            "filter": {"model_families": list(families or ())},
             "totals": totals,
             "by_model": by_model,
             "by_app_type": by_app_type,
@@ -827,9 +952,9 @@ def aggregate_usage(
         connection.close()
 
 
-def _rolling_bucket_label(start_epoch: int, window_key: str) -> str:
+def _rolling_bucket_label(start_epoch: int, bucket_seconds: int) -> str:
     label_time = datetime.fromtimestamp(start_epoch, tz=SHANGHAI_TZ)
-    if window_key == "5m":
+    if bucket_seconds < 60:
         return label_time.strftime("%H:%M:%S")
     return label_time.strftime("%H:%M")
 
@@ -839,8 +964,9 @@ def aggregate_rolling_usage(
     window_key: str,
     rate: Decimal,
     now: Optional[datetime] = None,
+    families: Optional[Sequence[str]] = None,
 ) -> Dict[str, Any]:
-    window_config = ROLLING_WINDOWS.get(window_key)
+    window_config = resolve_rolling_window(window_key)
     if window_config is None:
         raise ValueError(f"Unsupported rolling window: {window_key}")
 
@@ -852,6 +978,7 @@ def aggregate_rolling_usage(
     start_epoch = end_epoch - duration_seconds
     start_at = datetime.fromtimestamp(start_epoch, tz=timezone.utc)
 
+    where_sql, family_params = _family_filter_clause(families)
     connection = connect_readonly(db_path)
     try:
         totals, total_cost, by_model, by_app_type, totals_row = _query_summary_aggregates(
@@ -859,6 +986,7 @@ def aggregate_rolling_usage(
             start_epoch,
             end_epoch,
             rate,
+            families=families,
         )
         bucket_rows = connection.execute(
             USAGE_CTE
@@ -874,10 +1002,13 @@ def aggregate_rolling_usage(
                 COALESCE(SUM(cache_creation_tokens), 0) AS cache_creation_tokens,
                 COALESCE(SUM(cost_usd), 0) AS cost_usd
             FROM ranged
+            """
+            + where_sql
+            + """
             GROUP BY bucket_index
             ORDER BY bucket_index ASC
             """,
-            (start_epoch, end_epoch, start_epoch, bucket_seconds),
+            (start_epoch, end_epoch, start_epoch, bucket_seconds) + family_params,
         ).fetchall()
 
         buckets_by_index = {
@@ -900,13 +1031,13 @@ def aggregate_rolling_usage(
                     "end_exclusive": iso_shanghai(
                         datetime.fromtimestamp(bucket_end_epoch, tz=timezone.utc)
                     ),
-                    "label": _rolling_bucket_label(bucket_start_epoch, window_key),
+                    "label": _rolling_bucket_label(bucket_start_epoch, bucket_seconds),
                     **metrics,
                 }
             )
 
         end_at = datetime.fromtimestamp(end_epoch, tz=timezone.utc)
-        granularity = "30 秒" if window_key == "5m" else "5 分钟"
+        granularity = _rolling_granularity_label(bucket_seconds)
         return {
             "mode": "rolling",
             "range": {
@@ -925,6 +1056,7 @@ def aggregate_rolling_usage(
                 "usd_to_cny": float(rate),
                 "estimated": True,
             },
+            "filter": {"model_families": list(families or ())},
             "totals": totals,
             "by_model": by_model,
             "by_app_type": by_app_type,
@@ -1191,6 +1323,7 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
                     usage_request.window or "",
                     usage_request.rate,
                     now=captured_now,
+                    families=usage_request.families,
                 )
             else:
                 start_date = usage_request.start_date
@@ -1203,6 +1336,7 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
                     end_date,
                     usage_request.rate,
                     generated_at=captured_now,
+                    families=usage_request.families,
                 )
             payload["conversion"].update(rate_resolution.metadata())
         except ApiValidationError as exc:

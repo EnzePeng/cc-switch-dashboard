@@ -452,11 +452,19 @@ class ValidationTests(unittest.TestCase):
         self.assertEqual(default_rate_request.window, "1h")
         self.assertEqual(default_rate_request.rate, Decimal("7.20"))
 
+        custom_request = parse_usage_request({"window": ["15m"]}, now=self.now)
+        self.assertEqual(custom_request.mode, "rolling")
+        self.assertEqual(custom_request.window, "15m")
+
     def test_rolling_window_validation_rejects_bad_or_conflicting_parameters(self) -> None:
-        self.assert_validation_code(
-            "invalid_window",
-            lambda: parse_usage_request({"window": ["15m"]}, now=self.now),
-        )
+        for bad_window in ["abc", "0m", "1441m", "15s", "-5m"]:
+            self.assert_validation_code(
+                "invalid_window",
+                lambda bad_window=bad_window: parse_usage_request(
+                    {"window": [bad_window]},
+                    now=self.now,
+                ),
+            )
         self.assert_validation_code(
             "conflicting_parameters",
             lambda: parse_usage_request(
@@ -479,6 +487,34 @@ class ValidationTests(unittest.TestCase):
             "duplicate_parameter",
             lambda: parse_usage_request(
                 {"window": ["5m", "1h"]},
+                now=self.now,
+            ),
+        )
+
+    def test_family_filter_parsing_and_validation(self) -> None:
+        rolling = parse_usage_request({"window": ["5m"], "family": ["ds"]}, now=self.now)
+        self.assertEqual(rolling.families, ("ds",))
+        calendar = parse_usage_request(
+            {"start": ["2026-12-27"], "end": ["2026-12-27"], "family": ["all"]},
+            now=self.now,
+        )
+        self.assertEqual(calendar.families, ())
+        alias = parse_usage_request({"window": ["5m"], "family": ["DeepSeek"]}, now=self.now)
+        self.assertEqual(alias.families, ("ds",))
+        multi = parse_usage_request(
+            {"window": ["5m"], "family": ["gpt, ds,grok"]},
+            now=self.now,
+        )
+        self.assertEqual(multi.families, ("ds", "gpt", "grok"))
+        new_families = parse_usage_request(
+            {"window": ["5m"], "family": ["gemini,Grok"]},
+            now=self.now,
+        )
+        self.assertEqual(new_families.families, ("grok", "gemini"))
+        self.assert_validation_code(
+            "invalid_family",
+            lambda: parse_usage_request(
+                {"window": ["5m"], "family": ["llama"]},
                 now=self.now,
             ),
         )
@@ -803,6 +839,199 @@ class RollingAggregationTests(unittest.TestCase):
             9,
         )
 
+    def test_custom_minute_window_derives_bucket_configuration(self) -> None:
+        fifteen = aggregate_rolling_usage(self.db_path, "15m", Decimal("7.2"), now=self.now)
+        self.assertEqual(fifteen["range"]["window"], "15m")
+        self.assertEqual(fifteen["range"]["label"], "最近 15 分钟")
+        self.assertEqual(fifteen["range"]["duration_seconds"], 900)
+        self.assertEqual(fifteen["range"]["bucket_seconds"], 60)
+        self.assertEqual(fifteen["range"]["bucket_count"], 15)
+        self.assertEqual(fifteen["range"]["auto_refresh_seconds"], 60)
+        self.assertEqual(fifteen["trend"]["granularity"], "1 分钟")
+        self.assertEqual(len(fifteen["trend"]["buckets"]), 15)
+        self.assertEqual(fifteen["trend"]["buckets"][0]["label"], "19:50")
+        self.assertEqual(fifteen["trend"]["buckets"][-1]["label"], "20:04")
+        self.assertIn("alpha", {model["model"] for model in fifteen["by_model"]})
+        self.assertNotIn("excluded-end", {model["model"] for model in fifteen["by_model"]})
+
+        long_window = aggregate_rolling_usage(self.db_path, "240m", Decimal("7.2"), now=self.now)
+        self.assertEqual(long_window["range"]["duration_seconds"], 14400)
+        self.assertEqual(long_window["range"]["bucket_seconds"], 600)
+        self.assertEqual(long_window["range"]["bucket_count"], 24)
+        self.assertEqual(long_window["range"]["auto_refresh_seconds"], 300)
+        self.assertEqual(long_window["trend"]["granularity"], "10 分钟")
+
+        tiny_window = aggregate_rolling_usage(self.db_path, "1m", Decimal("7.2"), now=self.now)
+        self.assertEqual(tiny_window["range"]["duration_seconds"], 60)
+        self.assertEqual(tiny_window["range"]["bucket_seconds"], 30)
+        self.assertEqual(tiny_window["range"]["bucket_count"], 2)
+        self.assertEqual(tiny_window["range"]["auto_refresh_seconds"], 30)
+        self.assertEqual(tiny_window["trend"]["granularity"], "30 秒")
+
+        with self.assertRaises(ValueError):
+            aggregate_rolling_usage(self.db_path, "abc", Decimal("7.2"), now=self.now)
+
+
+def create_family_fixture(path: Path) -> None:
+    rows = [
+        ("c1", "claude", "claude-opus-5-6", 100, 10, 50, 0, "0.010",
+         timestamp(2026, 12, 27, 12, 1, 0), 200, 1),
+        ("c2", "claude", "claude-sonnet-5", 200, 20, 0, 0, "0.020",
+         timestamp(2026, 12, 27, 12, 2, 0), 200, 1),
+        ("c3", "claude", "claude-gpt-5", 40, 4, 0, 0, "0.003",
+         timestamp(2026, 12, 27, 12, 1, 10), 200, 1),
+        ("d1", "codex", "deepseek-chat", 50, 5, 10, 0, "0.005",
+         timestamp(2026, 12, 27, 12, 1, 30), 200, 2),
+        ("d2", "codex", "ds-v3", 30, 3, 0, 0, "0.001",
+         timestamp(2026, 12, 27, 12, 3, 0), 200, 2),
+        ("g1", "codex", "gpt-5-codex", 40, 4, 0, 0, "0.002",
+         timestamp(2026, 12, 27, 12, 2, 30), 200, 1),
+        ("g2", "codex", "chatgpt-4o-mini", 20, 2, 0, 0, "0.0005",
+         timestamp(2026, 12, 27, 12, 3, 30), 200, 1),
+        ("u1", "codex", "glm-4", 7, 0, 0, 0, "0.0007",
+         timestamp(2026, 12, 27, 12, 1, 20), 200, 1),
+        ("x1", "codex", "grok-4", 15, 1, 0, 0, "0.004",
+         timestamp(2026, 12, 27, 12, 1, 40), 200, 1),
+        ("m1", "codex", "gemini-3-pro", 25, 2, 0, 0, "0.006",
+         timestamp(2026, 12, 27, 12, 2, 10), 200, 1),
+    ]
+    connection = sqlite3.connect(path)
+    try:
+        connection.executescript(SCHEMA)
+        connection.executemany(
+            """
+            INSERT INTO proxy_request_logs (
+                request_id,
+                provider_id,
+                app_type,
+                model,
+                input_tokens,
+                output_tokens,
+                cache_read_tokens,
+                cache_creation_tokens,
+                total_cost_usd,
+                created_at,
+                status_code,
+                input_token_semantics
+            ) VALUES (?, 'fixture', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            rows,
+        )
+        connection.commit()
+    finally:
+        connection.close()
+
+
+class FamilyFilterTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.temp_directory = tempfile.TemporaryDirectory()
+        self.db_path = Path(self.temp_directory.name) / "family.db"
+        create_family_fixture(self.db_path)
+        self.now = datetime(2026, 12, 27, 12, 5, 0, tzinfo=timezone.utc)
+
+    def tearDown(self) -> None:
+        self.temp_directory.cleanup()
+
+    def test_rolling_family_filter_restricts_totals_models_and_buckets(self) -> None:
+        claude = aggregate_rolling_usage(
+            self.db_path, "5m", Decimal("7.2"), now=self.now, families=("claude",)
+        )
+        self.assertEqual(claude["filter"], {"model_families": ["claude"]})
+        self.assertEqual(claude["totals"]["request_count"], 3)
+        self.assertEqual(claude["totals"]["input_tokens"], 340)
+        self.assertEqual(claude["totals"]["output_tokens"], 34)
+        self.assertEqual(claude["totals"]["total_tokens"], 374)
+        self.assertAlmostEqual(claude["totals"]["cost_usd"], 0.033)
+        self.assertEqual(
+            [item["model"] for item in claude["by_model"]],
+            ["claude-sonnet-5", "claude-opus-5-6", "claude-gpt-5"],
+        )
+        buckets = claude["trend"]["buckets"]
+        self.assertEqual(sum(bucket["request_count"] for bucket in buckets), 3)
+        self.assertEqual(buckets[2]["request_count"], 2)
+        self.assertEqual(buckets[4]["request_count"], 1)
+        self.assertEqual(buckets[0]["request_count"], 0)
+
+        gpt = aggregate_rolling_usage(
+            self.db_path, "5m", Decimal("7.2"), now=self.now, families=("gpt",)
+        )
+        self.assertEqual(
+            sorted(item["model"] for item in gpt["by_model"]),
+            ["chatgpt-4o-mini", "gpt-5-codex"],
+        )
+        self.assertEqual(gpt["totals"]["request_count"], 2)
+
+        ds = aggregate_rolling_usage(
+            self.db_path, "5m", Decimal("7.2"), now=self.now, families=("ds",)
+        )
+        self.assertEqual(
+            sorted(item["model"] for item in ds["by_model"]),
+            ["deepseek-chat", "ds-v3"],
+        )
+        self.assertEqual(ds["totals"]["request_count"], 2)
+
+        grok = aggregate_rolling_usage(
+            self.db_path, "5m", Decimal("7.2"), now=self.now, families=("grok",)
+        )
+        self.assertEqual([item["model"] for item in grok["by_model"]], ["grok-4"])
+        self.assertEqual(grok["totals"]["request_count"], 1)
+        self.assertAlmostEqual(grok["totals"]["input_tokens"], 15)
+
+        gemini = aggregate_rolling_usage(
+            self.db_path, "5m", Decimal("7.2"), now=self.now, families=("gemini",)
+        )
+        self.assertEqual([item["model"] for item in gemini["by_model"]], ["gemini-3-pro"])
+        self.assertEqual(gemini["totals"]["request_count"], 1)
+
+        multi = aggregate_rolling_usage(
+            self.db_path,
+            "5m",
+            Decimal("7.2"),
+            now=self.now,
+            families=("ds", "grok", "gemini"),
+        )
+        self.assertEqual(multi["filter"], {"model_families": ["ds", "grok", "gemini"]})
+        self.assertEqual(multi["totals"]["request_count"], 4)
+        self.assertEqual(
+            sorted(item["model"] for item in multi["by_model"]),
+            ["deepseek-chat", "ds-v3", "gemini-3-pro", "grok-4"],
+        )
+        bucket_grok = aggregate_rolling_usage(
+            self.db_path, "5m", Decimal("7.2"), now=self.now, families=("grok",)
+        )["trend"]["buckets"]
+        self.assertEqual(bucket_grok[3]["request_count"], 1)
+        self.assertEqual(sum(bucket["request_count"] for bucket in bucket_grok), 1)
+
+    def test_calendar_family_filter_and_unfiltered_baseline(self) -> None:
+        everything = aggregate_usage(
+            self.db_path, date(2026, 12, 27), date(2026, 12, 27), Decimal("7.2")
+        )
+        self.assertEqual(everything["filter"]["model_families"], [])
+        self.assertEqual(everything["totals"]["request_count"], 10)
+
+        ds = aggregate_usage(
+            self.db_path,
+            date(2026, 12, 27),
+            date(2026, 12, 27),
+            Decimal("7.2"),
+            families=("ds",),
+        )
+        self.assertEqual(ds["filter"], {"model_families": ["ds"]})
+        self.assertEqual(ds["totals"]["request_count"], 2)
+        self.assertEqual(ds["totals"]["input_tokens"], 90)
+        self.assertEqual(ds["daily"][0]["request_count"], 2)
+        self.assertEqual([item["model"] for item in ds["by_model"]], ["deepseek-chat", "ds-v3"])
+
+        empty = aggregate_usage(
+            self.db_path,
+            date(2026, 12, 26),
+            date(2026, 12, 26),
+            Decimal("7.2"),
+            families=("gpt",),
+        )
+        self.assertEqual(empty["totals"]["request_count"], 0)
+        self.assertIsNone(empty["totals"]["cache_hit_rate"])
+
 
 class HttpApiTests(unittest.TestCase):
     def setUp(self) -> None:
@@ -926,7 +1155,8 @@ class HttpApiTests(unittest.TestCase):
         self.assertEqual(usage["conversion"]["rate_source"], "cc-switch")
 
         for path, expected_code in [
-            ("/api/usage?window=15m&rate=7.2", "invalid_window"),
+            ("/api/usage?window=abc&rate=7.2", "invalid_window"),
+            ("/api/usage?window=0m&rate=7.2", "invalid_window"),
             (
                 "/api/usage?window=5m&start=2026-12-27&end=2026-12-27&rate=7.2",
                 "conflicting_parameters",
@@ -938,6 +1168,36 @@ class HttpApiTests(unittest.TestCase):
                 self.assertEqual(caught.exception.code, 400)
                 payload = json.loads(caught.exception.read().decode("utf-8"))
                 self.assertEqual(payload["error"]["code"], expected_code)
+
+    def test_family_filter_endpoint_and_validation(self) -> None:
+        status, filtered = self.get_json(
+            "/api/usage?start=2026-12-27&end=2026-12-27&family=ds"
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(filtered["filter"], {"model_families": ["ds"]})
+        self.assertEqual(filtered["totals"]["request_count"], 0)
+        self.assertEqual(filtered["by_model"], [])
+
+        _, all_families = self.get_json(
+            "/api/usage?start=2026-12-27&end=2026-12-27&family=all"
+        )
+        self.assertEqual(all_families["filter"]["model_families"], [])
+        self.assertEqual(all_families["totals"]["request_count"], 3)
+
+        _, multi = self.get_json(
+            "/api/usage?start=2026-12-27&end=2026-12-27&family=ds,grok"
+        )
+        self.assertEqual(multi["filter"], {"model_families": ["ds", "grok"]})
+        self.assertEqual(multi["totals"]["request_count"], 0)
+
+        with self.assertRaises(urllib.error.HTTPError) as caught:
+            urllib.request.urlopen(
+                f"{self.base_url}/api/usage?window=5m&family=llama&rate=7.2",
+                timeout=3,
+            )
+        self.assertEqual(caught.exception.code, 400)
+        payload = json.loads(caught.exception.read().decode("utf-8"))
+        self.assertEqual(payload["error"]["code"], "invalid_family")
 
     def test_write_methods_are_rejected(self) -> None:
         request = urllib.request.Request(

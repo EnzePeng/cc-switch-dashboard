@@ -1061,6 +1061,22 @@
     );
     dom.trendChart.append(title, description);
 
+    const chartGradient = (id, from, to) => {
+      const gradient = svgNode("linearGradient", { id, x1: 0, y1: 0, x2: 0, y2: 1 });
+      gradient.append(
+        svgNode("stop", { offset: "0%", "stop-color": from }),
+        svgNode("stop", { offset: "100%", "stop-color": to }),
+      );
+      return gradient;
+    };
+    const defs = svgNode("defs", {});
+    defs.append(
+      chartGradient("cost-bar-fill", "#ffb890", "#ff8f74"),
+      chartGradient("cost-bar-muted", "#ffe0d2", "#ffcdb9"),
+      chartGradient("token-area-fill", "rgba(108,125,240,0.26)", "rgba(108,125,240,0.02)"),
+    );
+    dom.trendChart.append(defs);
+
     if (!daily.length) {
       dom.trendChart.append(
         svgNode(
@@ -1069,7 +1085,7 @@
             x: width / 2,
             y: height / 2,
             "text-anchor": "middle",
-            fill: "#687671",
+            fill: "#8a8fb8",
             "font-size": 12,
           },
           "暂无每日数据",
@@ -1092,16 +1108,16 @@
       svgNode("text", {
         x: 10,
         y: 16,
-        fill: "#52615c",
+        fill: "#e87456",
         "font-size": 10,
-        "font-weight": 700,
+        "font-weight": 750,
       }, "费用 CNY"),
       svgNode("text", {
         x: 10,
         y: bottomY - 14,
-        fill: "#52615c",
+        fill: "#5160dd",
         "font-size": 10,
-        "font-weight": 700,
+        "font-weight": 750,
       }, "Token"),
     );
 
@@ -1113,14 +1129,15 @@
           y1: y,
           x2: width - margin.right,
           y2: y,
-          stroke: "#e2e8e4",
+          stroke: "#ece7fb",
           "stroke-width": 1,
+          "stroke-dasharray": ratio === 0 ? "none" : "3 4",
         }),
         svgNode("text", {
           x: margin.left - 7,
           y: y + 3,
           "text-anchor": "end",
-          fill: "#687671",
+          fill: "#8a8fb8",
           "font-size": 9,
         }, compactAxisMoney(maxCost * ratio, maxCost)),
       );
@@ -1134,14 +1151,15 @@
           y1: y,
           x2: width - margin.right,
           y2: y,
-          stroke: "#e2e8e4",
+          stroke: "#ece7fb",
           "stroke-width": 1,
+          "stroke-dasharray": ratio === 0 ? "none" : "3 4",
         }),
         svgNode("text", {
           x: margin.left - 7,
           y: y + 3,
           "text-anchor": "end",
-          fill: "#687671",
+          fill: "#8a8fb8",
           "font-size": 9,
         }, compactAxisTokens(maxTokens * ratio)),
       );
@@ -1159,8 +1177,8 @@
             y,
             width: barWidth,
             height: Math.max(1, topY + topHeight - y),
-            rx: Math.min(2, barWidth / 3),
-            fill: count > 0 ? "#c56a19" : "#d8b48f",
+            rx: Math.min(5, barWidth / 2),
+            fill: count > 0 ? "url(#cost-bar-fill)" : "url(#cost-bar-muted)",
           }),
         );
       }
@@ -1171,13 +1189,20 @@
       y: tokenY(Number(day.total_tokens) || 0),
     }));
     if (points.length > 1) {
-      const path = points.map((point, index) => `${index === 0 ? "M" : "L"}${point.x},${point.y}`).join(" ");
+      const linePath = points.map((point, index) => `${index === 0 ? "M" : "L"}${point.x},${point.y}`).join(" ");
+      const areaBase = bottomY + bottomHeight;
+      const areaPath = `${linePath} L${points[points.length - 1].x},${areaBase} L${points[0].x},${areaBase} Z`;
       dom.trendChart.append(
         svgNode("path", {
-          d: path,
+          d: areaPath,
+          fill: "url(#token-area-fill)",
+          stroke: "none",
+        }),
+        svgNode("path", {
+          d: linePath,
           fill: "none",
-          stroke: "#38657f",
-          "stroke-width": 2,
+          stroke: "#6c7df0",
+          "stroke-width": 2.4,
           "stroke-linejoin": "round",
           "stroke-linecap": "round",
         }),
@@ -1188,10 +1213,10 @@
         svgNode("circle", {
           cx: point.x,
           cy: point.y,
-          r: daily.length <= 31 ? 2.2 : 1.2,
-          fill: "#38657f",
+          r: daily.length <= 31 ? 2.6 : 1.4,
+          fill: "#6c7df0",
           stroke: "#ffffff",
-          "stroke-width": daily.length <= 31 ? 1 : 0,
+          "stroke-width": daily.length <= 31 ? 1.4 : 0,
         }),
       );
     }

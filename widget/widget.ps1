@@ -49,7 +49,17 @@ $script:LastLauncherAttemptAt = $null
 $script:Exiting = $false
 $script:DisplaySettingsHandler = $null
 $script:PinMenuItem = $null
+$script:WidgetPinMenuItem = $null
+$script:WidgetMenu = $null
 $script:Mutex = $null
+$script:WidgetMenus = @()
+$script:WidgetBrushConverter = $null
+$script:MenuOpen = $false
+$script:LastActiveFamilies = @()
+$script:ModeItemRefs = @()
+$script:PresetItemRefs = @()
+$script:ModelFilterItemRefs = @()
+$script:RecentMinutePresets = @(1, 5, 10, 15, 30, 60)
 
 function Initialize-WidgetDirectories {
     foreach ($path in @($script:StateRoot, $script:LogRoot)) {
@@ -122,6 +132,11 @@ function Write-WidgetRuntime {
             row1 = [string]$script:LastRow1
             row2 = [string]$script:LastRow2
             connectionState = [string]$script:LastConnectionState
+            mode = if ($null -ne $script:Settings) { [string]$script:Settings.Mode } else { "today" }
+            modelFilter = if ($null -ne $script:Settings) { [string]$script:Settings.ModelFilter } else { "" }
+            modelFilterLabel = if ($null -ne $script:Settings) { Get-WidgetModelFilterLabel -Filter $script:Settings.ModelFilter } else { "" }
+            recentMinutes = if ($null -ne $script:Settings) { [int]$script:Settings.RecentMinutes } else { $script:WidgetDefaultRecentMinutes }
+            activeFamilies = @($script:LastActiveFamilies)
             settings = $script:Settings
             lastSuccessAt = $script:LastSuccessAt
             totals = if ($script:LastUsage) {
@@ -272,7 +287,8 @@ function Enable-WidgetGlass {
         $accent = New-Object CcsWidgetNative.Native+ACCENT_POLICY
         $accent.AccentState = $state
         $accent.AccentFlags = 2
-        $accent.GradientColor = [Convert]::ToInt32("CC172823", 16)
+        # Milky lavender acrylic tint (Win32 color is 0xAABBGGRR).
+        $accent.GradientColor = [Convert]::ToInt32("D0FFEFF4", 16)
         $accent.AnimationId = 0
         $size = [System.Runtime.InteropServices.Marshal]::SizeOf($accent)
         $pointer = [System.Runtime.InteropServices.Marshal]::AllocHGlobal($size)
@@ -295,7 +311,7 @@ function Enable-WidgetGlass {
         }
     }
 
-    $darkMode = 1
+    $darkMode = 0
     try {
         [CcsWidgetNative.Native]::DwmSetWindowAttribute(
             $handle,
@@ -329,6 +345,16 @@ function Enable-WidgetGlass {
         $script:GlassMode = "blur"
     } else {
         $script:GlassMode = "translucent-fallback"
+    }
+    if ($script:GlassMode -eq "translucent-fallback" -and $null -ne $script:Window) {
+        try {
+            $surface = $script:Window.FindName("Surface")
+            if ($null -ne $surface -and $null -ne $script:WidgetBrushConverter) {
+                $surface.Background = $script:WidgetBrushConverter.ConvertFromString("#F7F4F0FF")
+                $surface.Opacity = 0.98
+            }
+        } catch {
+        }
     }
     Write-WidgetLog `
         -Level "info" `
@@ -413,13 +439,233 @@ function Update-WidgetCue {
     if ($script:Settings.Pinned) {
         $pinCue.Opacity = 1.0
         $pinCue.ToolTip = "已固定，保持完整显示"
+        if ($null -ne $script:WidgetBrushConverter) {
+            $pinCue.Fill = $script:WidgetBrushConverter.ConvertFromString("#FF9C7C")
+        }
     } else {
-        $pinCue.Opacity = 0.34
+        $pinCue.Opacity = 0.55
         $pinCue.ToolTip = "自动隐藏"
+        if ($null -ne $script:WidgetBrushConverter) {
+            $pinCue.Fill = $script:WidgetBrushConverter.ConvertFromString("#8E9AF2")
+        }
     }
     if ($null -ne $script:PinMenuItem) {
         $script:PinMenuItem.Checked = [bool]$script:Settings.Pinned
     }
+    if ($null -ne $script:WidgetPinMenuItem) {
+        $script:WidgetPinMenuItem.IsChecked = [bool]$script:Settings.Pinned
+    }
+}
+
+$script:MascotDefinitions = [ordered]@{
+    MascotDs = @{ Family = "ds"; Name = "DeepSeek" }
+    MascotClaude = @{ Family = "claude"; Name = "Claude" }
+    MascotGpt = @{ Family = "gpt"; Name = "GPT" }
+    MascotGrok = @{ Family = "grok"; Name = "Grok" }
+    MascotGemini = @{ Family = "gemini"; Name = "Gemini" }
+}
+
+function Set-WidgetMascotState {
+    param([string[]]$Families = @())
+
+    $script:LastActiveFamilies = @($Families)
+    if ($null -eq $script:Window) {
+        return
+    }
+    $filter = @(Get-WidgetModelFilterFamilies -Filter $script:Settings.ModelFilter)
+    $filtering = $filter.Count -gt 0
+    foreach ($controlName in $script:MascotDefinitions.Keys) {
+        $element = $script:Window.FindName($controlName)
+        if ($null -eq $element) {
+            continue
+        }
+        $def = $script:MascotDefinitions[$controlName]
+        $selected = $filter -contains $def.Family
+        $active = $Families -contains $def.Family
+        if ($filtering) {
+            $element.Opacity = if ($selected) { 1.0 } else { 0.4 }
+            $element.BorderBrush = if ($selected) {
+                $script:WidgetBrushConverter.ConvertFromString("#6C7DF0")
+            } else {
+                $script:WidgetBrushConverter.ConvertFromString("#FFFFFF")
+            }
+            $element.BorderThickness = if ($selected) {
+                New-Object System.Windows.Thickness 2
+            } else {
+                New-Object System.Windows.Thickness 1.5
+            }
+            $stateText = if ($selected) {
+                "已选中，再点一次取消（可多选）"
+            } elseif ($active) {
+                "正在使用，点击加入筛选"
+            } else {
+                "点击加入筛选"
+            }
+        } else {
+            $element.Opacity = if ($active) { 1.0 } else { 0.32 }
+            $element.BorderBrush = $script:WidgetBrushConverter.ConvertFromString("#FFFFFF")
+            $element.BorderThickness = New-Object System.Windows.Thickness 1.5
+            $stateText = if ($active) { "正在使用，点击只看该模型" } else { "未使用，点击只看该模型" }
+        }
+        $element.ToolTip = "$($def.Name) · $stateText"
+    }
+}
+
+function Set-WidgetModelFilter {
+    param([string]$Filter)
+
+    $normalized = ConvertTo-WidgetModelFilterList -Filter $Filter
+    if ([string]$script:Settings.ModelFilter -eq $normalized) {
+        return
+    }
+    $script:Settings.ModelFilter = $normalized
+    Save-WidgetSettings
+    Update-WidgetModeUi
+    Set-WidgetMascotState -Families $script:LastActiveFamilies
+    Write-WidgetLog -Level "info" -Message "model_filter_changed families=$normalized"
+    Refresh-WidgetUsage
+}
+
+function Toggle-WidgetModelFilter {
+    param([string]$Family)
+
+    $current = @(Get-WidgetModelFilterFamilies -Filter $script:Settings.ModelFilter)
+    if ($current -contains $Family) {
+        $next = @($current | Where-Object { $_ -ne $Family })
+    } else {
+        $next = @($current + $Family)
+    }
+    Set-WidgetModelFilter -Filter ($next -join ",")
+}
+
+function Update-WidgetModeUi {
+    $mode = [string]$script:Settings.Mode
+    $minutes = [int]$script:Settings.RecentMinutes
+    if ($null -ne $script:Window) {
+        $badge = $script:Window.FindName("ModeBadge")
+        $pill = $script:Window.FindName("ModeBadgePill")
+        if ($null -ne $badge) {
+            $badge.Text = Get-WidgetModeLabel -Settings $script:Settings
+            $badge.ToolTip = "当前统计范围：$(Get-WidgetPeriodName -Settings $script:Settings)（右键切换）"
+        }
+        if ($null -ne $pill -and $null -ne $script:WidgetBrushConverter) {
+            if ($mode -eq "recent") {
+                $pill.Background = $script:WidgetBrushConverter.ConvertFromString("#3DFF9676")
+                if ($null -ne $badge) {
+                    $badge.Foreground = $script:WidgetBrushConverter.ConvertFromString("#C25A40")
+                }
+            } else {
+                $pill.Background = $script:WidgetBrushConverter.ConvertFromString("#2E6C7DF0")
+                if ($null -ne $badge) {
+                    $badge.Foreground = $script:WidgetBrushConverter.ConvertFromString("#5560DC")
+                }
+            }
+        }
+    }
+    foreach ($ref in @($script:ModeItemRefs)) {
+        $checked = $ref.Kind -eq $mode
+        if ($ref.IsWpf) {
+            $ref.Item.IsChecked = $checked
+            if ($ref.Kind -eq "recent") {
+                $ref.Item.Header = "统计最近 $minutes 分钟"
+            }
+        } else {
+            $ref.Item.Checked = $checked
+            if ($ref.Kind -eq "recent") {
+                $ref.Item.Text = "统计最近 $minutes 分钟"
+            }
+        }
+    }
+    foreach ($ref in @($script:PresetItemRefs)) {
+        $selected = [int]$ref.Minutes -eq $minutes
+        if ($ref.IsWpf) {
+            $ref.Item.IsChecked = $selected
+        } else {
+            $ref.Item.Checked = $selected
+        }
+    }
+    $filterFamilies = @(Get-WidgetModelFilterFamilies -Filter $script:Settings.ModelFilter)
+    foreach ($ref in @($script:ModelFilterItemRefs)) {
+        $selected = if ($ref.Kind -eq "all") {
+            $filterFamilies.Count -eq 0
+        } else {
+            $filterFamilies -contains $ref.Kind
+        }
+        if ($ref.IsWpf) {
+            $ref.Item.IsChecked = $selected
+        } else {
+            $ref.Item.Checked = $selected
+        }
+    }
+}
+
+function Set-WidgetMode {
+    param(
+        [ValidateSet("today", "recent")]
+        [string]$Mode
+    )
+
+    if ([string]$script:Settings.Mode -eq $Mode) {
+        return
+    }
+    $script:Settings.Mode = $Mode
+    Save-WidgetSettings
+    Update-WidgetModeUi
+    Write-WidgetLog -Level "info" -Message "mode_changed mode=$Mode recent_minutes=$($script:Settings.RecentMinutes)"
+    Refresh-WidgetUsage
+}
+
+function Toggle-WidgetRecentMode {
+    if ([string]$script:Settings.Mode -eq "recent") {
+        Set-WidgetMode -Mode "today"
+    } else {
+        Set-WidgetMode -Mode "recent"
+    }
+}
+
+function Set-WidgetRecentMinutes {
+    param(
+        [int]$Minutes,
+        [bool]$Activate = $true
+    )
+
+    $clamped = [int][math]::Min(
+        $script:WidgetMaxRecentMinutes,
+        [math]::Max($script:WidgetMinRecentMinutes, $Minutes)
+    )
+    $modeBefore = [string]$script:Settings.Mode
+    $minutesBefore = [int]$script:Settings.RecentMinutes
+    $script:Settings.RecentMinutes = $clamped
+    if ($Activate) {
+        $script:Settings.Mode = "recent"
+    }
+    Save-WidgetSettings
+    Update-WidgetModeUi
+    Write-WidgetLog -Level "info" -Message "recent_minutes_changed minutes=$clamped mode=$($script:Settings.Mode)"
+    if ($clamped -ne $minutesBefore -or [string]$script:Settings.Mode -ne $modeBefore) {
+        Refresh-WidgetUsage
+    }
+}
+
+function Show-WidgetMinutesDialog {
+    $current = [int]$script:Settings.RecentMinutes
+    $prompt = "请输入「最近 N 分钟」的分钟数（$($script:WidgetMinRecentMinutes) 到 $($script:WidgetMaxRecentMinutes)）："
+    try {
+        Add-Type -AssemblyName Microsoft.VisualBasic -ErrorAction Stop
+        $answer = [Microsoft.VisualBasic.Interaction]::InputBox($prompt, "悬浮框统计时长", [string]$current)
+    } catch {
+        Write-WidgetLog -Level "warn" -Message "minutes_dialog_failed error=$($_.Exception.Message)"
+        return
+    }
+    if ([string]::IsNullOrWhiteSpace($answer)) {
+        return
+    }
+    $minutes = 0
+    if (-not [int]::TryParse(([string]$answer).Trim(), [ref]$minutes)) {
+        Write-WidgetLog -Level "warn" -Message "minutes_dialog_invalid input=$answer"
+        return
+    }
+    Set-WidgetRecentMinutes -Minutes $minutes -Activate $true
 }
 
 function Set-WidgetTextRows {
@@ -427,7 +673,8 @@ function Set-WidgetTextRows {
         [string]$Row1,
         [string]$Row2,
         [string]$State,
-        [string]$RateToolTip
+        [string]$RateToolTip,
+        [string]$DetailToolTip
     )
 
     $script:LastRow1 = $Row1
@@ -440,19 +687,29 @@ function Set-WidgetTextRows {
         $tokenValue = $Row1
         $cacheValue = ""
         if ($Row1 -match "^Token (.+?) · 缓存 (.+)$") {
-            $tokenValue = "Token $($Matches[1])"
+            $tokenValue = $Matches[1]
             $cacheValue = "缓存 $($Matches[2])"
+        } elseif ($Row1 -match "^Token 暂不可用 · 缓存 (.+)$") {
+            $tokenValue = "暂不可用"
+            $cacheValue = "缓存 $($Matches[1])"
         }
         if ($token) {
             $token.Text = $tokenValue
+            if (-not [string]::IsNullOrWhiteSpace($DetailToolTip)) {
+                $token.ToolTip = $DetailToolTip
+            }
         }
         if ($cache) {
             $cache.Text = $cacheValue
+            if (-not [string]::IsNullOrWhiteSpace($DetailToolTip)) {
+                $cache.ToolTip = $DetailToolTip
+            }
         }
         if ($secondary) {
             $secondary.Text = $Row2
             $secondary.ToolTip = $RateToolTip
         }
+        Update-WidgetModeUi
     }
     Write-WidgetRuntime -State "running"
 }
@@ -547,7 +804,19 @@ function Refresh-WidgetUsage {
     $script:Refreshing = $true
     try {
         $today = Get-ShanghaiToday
-        $uri = "$script:ApiBaseUrl/api/usage?start=$today&end=$today"
+        $periodName = Get-WidgetPeriodName -Settings $script:Settings
+        $filterLabel = Get-WidgetModelFilterLabel -Filter $script:Settings.ModelFilter
+        if ([string]$script:Settings.Mode -eq "recent") {
+            $recentMinutes = [int]$script:Settings.RecentMinutes
+            $uri = "$script:ApiBaseUrl/api/usage?window=${recentMinutes}m"
+        } else {
+            $uri = "$script:ApiBaseUrl/api/usage?start=$today&end=$today"
+        }
+        $filterFamilies = ConvertTo-WidgetModelFilterList -Filter $script:Settings.ModelFilter
+        if ($filterFamilies) {
+            $uri = "$uri&family=$filterFamilies"
+        }
+        $tooltipPrefix = if ($filterLabel) { "$periodName · $filterLabel 用量" } else { "$periodName 用量" }
         try {
             $response = $script:HttpClient.GetAsync($uri).GetAwaiter().GetResult()
             $response.EnsureSuccessStatusCode() | Out-Null
@@ -564,17 +833,20 @@ function Refresh-WidgetUsage {
             }
             $rows = Get-WidgetDisplayRows -State "data" -Usage $usage
             $rateToolTip = Get-WidgetRateToolTip -Usage $usage
+            $detailToolTip = Get-WidgetDetailToolTip -Usage $usage -Prefix $tooltipPrefix
             $script:LastUsage = $usage
             $script:LastSuccessAt = (Get-Date).ToUniversalTime().ToString("o")
+            Set-WidgetMascotState -Families @($usage.ActiveFamilies)
             Set-WidgetTextRows `
                 -Row1 $rows.Row1 `
                 -Row2 $rows.Row2 `
                 -State "connected" `
-                -RateToolTip $rateToolTip
-            Write-WidgetLog -Level "info" -Message "refresh_ok date=$today total_tokens=$($usage.TotalTokens) cache_hit_rate=$($usage.CacheHitRate) cost_cny=$($usage.CostCny) usd_to_cny=$($usage.RateCny) rate_source=$($usage.RateSource) rate_state=$($usage.RateState)"
+                -RateToolTip $rateToolTip `
+                -DetailToolTip $detailToolTip
+            Write-WidgetLog -Level "info" -Message "refresh_ok period=$periodName family_filter=$filterFamilies total_tokens=$($usage.TotalTokens) cache_hit_rate=$($usage.CacheHitRate) cost_cny=$($usage.CostCny) usd_to_cny=$($usage.RateCny) rate_source=$($usage.RateSource) rate_state=$($usage.RateState) active_models=$(@($usage.ActiveFamilies) -join ',')"
         } catch {
             $message = $_.Exception.Message.Replace("`r", " ").Replace("`n", " ")
-            Write-WidgetLog -Level "warn" -Message "refresh_failed date=$today error=$message"
+            Write-WidgetLog -Level "warn" -Message "refresh_failed period=$periodName error=$message"
             $launcherStarted = $false
             if ($AllowLauncherStart) {
                 $launcherStarted = Start-DashboardDurably
@@ -623,9 +895,6 @@ function Refresh-WidgetUsage {
 
 function Toggle-WidgetPinned {
     $script:Settings.Pinned = -not $script:Settings.Pinned
-    if ($script:Settings.Pinned -and $script:Settings.Edge -eq "none") {
-        $script:Settings.Edge = "right"
-    }
     Apply-WidgetPlacement -Hidden $false
     if (-not $script:Settings.Pinned -and $script:Settings.Edge -ne "none") {
         $script:HideDeadline = (Get-WidgetTickMilliseconds) + 700
@@ -644,6 +913,9 @@ function Reset-WidgetPosition {
         Top = $null
         ScreenDeviceName = $null
         ScreenBounds = $null
+        Mode = [string]$script:Settings.Mode
+        RecentMinutes = [int]$script:Settings.RecentMinutes
+        ModelFilter = [string]$script:Settings.ModelFilter
     }
     Apply-WidgetPlacement -Hidden (-not $pinned)
     Save-WidgetSettings
@@ -716,6 +988,16 @@ function Invoke-WidgetInteractionTick {
     if ($null -eq $script:Window -or $script:Exiting) {
         return
     }
+    # Keep the widget visible while one of its menus is open.
+    if ($script:MenuOpen) {
+        $script:HideDeadline = $null
+        return
+    }
+    # While visible with no docking behavior to watch, skip native polling entirely.
+    if (-not $script:IsHidden -and -not $script:Dragging -and ($script:Settings.Pinned -or $script:Settings.Edge -eq "none")) {
+        $script:HideDeadline = $null
+        return
+    }
     $rect = Get-WidgetWindowRect
     if ($null -eq $rect) {
         return
@@ -781,17 +1063,20 @@ function Create-WidgetTrayIcon {
     try {
         $graphics.SmoothingMode = [System.Drawing.Drawing2D.SmoothingMode]::AntiAlias
         $graphics.Clear([System.Drawing.Color]::Transparent)
-        $tealBrush = New-Object System.Drawing.SolidBrush ([System.Drawing.Color]::FromArgb(255, 11, 95, 87))
-        $whitePen = New-Object System.Drawing.Pen ([System.Drawing.Color]::White), 2.4
+        $badgeBrush = New-Object System.Drawing.SolidBrush ([System.Drawing.Color]::FromArgb(255, 108, 125, 240))
+        $whitePen = New-Object System.Drawing.Pen ([System.Drawing.Color]::FromArgb(255, 255, 246, 238)), 2.4
+        $ringPen = New-Object System.Drawing.Pen ([System.Drawing.Color]::FromArgb(210, 255, 255, 255)), 1.6
         try {
-            $graphics.FillEllipse($tealBrush, 1, 1, 30, 30)
+            $graphics.FillEllipse($badgeBrush, 1, 1, 30, 30)
+            $graphics.DrawEllipse($ringPen, 1.6, 1.6, 28.8, 28.8)
             $graphics.DrawLine($whitePen, 8, 23, 8, 18)
             $graphics.DrawLine($whitePen, 14, 23, 14, 13)
             $graphics.DrawLine($whitePen, 20, 23, 20, 9)
             $graphics.DrawLine($whitePen, 6, 25, 25, 25)
         } finally {
-            $tealBrush.Dispose()
+            $badgeBrush.Dispose()
             $whitePen.Dispose()
+            $ringPen.Dispose()
         }
         $script:TrayIcon = [System.Drawing.Icon]::FromHandle($script:TrayBitmap.GetHicon())
     } finally {
@@ -824,7 +1109,59 @@ function Initialize-WidgetTray {
     $exitItem = New-Object System.Windows.Forms.ToolStripMenuItem "退出"
     $exitItem.Add_Click({ Exit-Widget })
 
+    $todayItem = New-Object System.Windows.Forms.ToolStripMenuItem "统计今日"
+    $todayItem.CheckOnClick = $false
+    $todayItem.Add_Click({ Set-WidgetMode -Mode "today" })
+
+    $recentItem = New-Object System.Windows.Forms.ToolStripMenuItem "统计最近 5 分钟"
+    $recentItem.CheckOnClick = $false
+    $recentItem.Add_Click({ Toggle-WidgetRecentMode })
+
+    $minutesMenu = New-Object System.Windows.Forms.ToolStripMenuItem "最近时长"
+    foreach ($preset in @($script:RecentMinutePresets)) {
+        $presetItem = New-Object System.Windows.Forms.ToolStripMenuItem
+        $presetItem.Text = if ($preset -ge 60 -and ($preset % 60) -eq 0) { "$($preset / 60) 小时（$preset 分钟）" } else { "$preset 分钟" }
+        $presetItem.CheckOnClick = $false
+        $presetItem.Tag = $preset
+        $presetItem.Add_Click({
+            $value = [int]$this.Tag
+            Set-WidgetRecentMinutes -Minutes $value -Activate $true
+        })
+        $minutesMenu.DropDownItems.Add($presetItem) | Out-Null
+        $script:PresetItemRefs += @{ Minutes = $preset; Item = $presetItem; IsWpf = $false }
+    }
+    $minutesMenu.DropDownItems.Add((New-Object System.Windows.Forms.ToolStripSeparator)) | Out-Null
+    $customItem = New-Object System.Windows.Forms.ToolStripMenuItem "自定义…"
+    $customItem.Add_Click({ Show-WidgetMinutesDialog })
+    $minutesMenu.DropDownItems.Add($customItem) | Out-Null
+
+    $script:ModeItemRefs += @{ Kind = "today"; Item = $todayItem; IsWpf = $false }
+    $script:ModeItemRefs += @{ Kind = "recent"; Item = $recentItem; IsWpf = $false }
+
+    $filterMenu = New-Object System.Windows.Forms.ToolStripMenuItem "模型筛选（可多选）"
+    $allFilterItem = New-Object System.Windows.Forms.ToolStripMenuItem "全部模型"
+    $allFilterItem.CheckOnClick = $false
+    $allFilterItem.Tag = "all"
+    $allFilterItem.Add_Click({ Set-WidgetModelFilter -Filter "" })
+    $filterMenu.DropDownItems.Add($allFilterItem) | Out-Null
+    $filterMenu.DropDownItems.Add((New-Object System.Windows.Forms.ToolStripSeparator)) | Out-Null
+    $script:ModelFilterItemRefs += @{ Kind = "all"; Item = $allFilterItem; IsWpf = $false }
+    foreach ($family in @($script:WidgetModelFamilies)) {
+        $familyItem = New-Object System.Windows.Forms.ToolStripMenuItem (Get-WidgetModelFilterName -Family $family)
+        $familyItem.CheckOnClick = $false
+        $familyItem.Tag = $family
+        $familyItem.Add_Click({ Toggle-WidgetModelFilter -Family ([string]$this.Tag) })
+        $filterMenu.DropDownItems.Add($familyItem) | Out-Null
+        $script:ModelFilterItemRefs += @{ Kind = $family; Item = $familyItem; IsWpf = $false }
+    }
+
     $menu.Items.Add($script:PinMenuItem) | Out-Null
+    $menu.Items.Add((New-Object System.Windows.Forms.ToolStripSeparator)) | Out-Null
+    $menu.Items.Add($todayItem) | Out-Null
+    $menu.Items.Add($recentItem) | Out-Null
+    $menu.Items.Add($minutesMenu) | Out-Null
+    $menu.Items.Add($filterMenu) | Out-Null
+    $menu.Items.Add((New-Object System.Windows.Forms.ToolStripSeparator)) | Out-Null
     $menu.Items.Add($refreshItem) | Out-Null
     $menu.Items.Add($openItem) | Out-Null
     $menu.Items.Add((New-Object System.Windows.Forms.ToolStripSeparator)) | Out-Null
@@ -832,6 +1169,110 @@ function Initialize-WidgetTray {
     $menu.Items.Add($exitItem) | Out-Null
     $script:NotifyIcon.ContextMenuStrip = $menu
     $script:NotifyIcon.Add_DoubleClick({ Open-Dashboard })
+    Update-WidgetModeUi
+    Update-WidgetCue
+}
+
+function New-WidgetContextItem {
+    param(
+        [string]$Header,
+        [scriptblock]$OnClick,
+        [switch]$Checkable,
+        [switch]$SeparatorBefore
+    )
+
+    $item = New-Object System.Windows.Controls.MenuItem
+    $item.Header = $Header
+    $item.FontFamily = New-Object System.Windows.Media.FontFamily "Microsoft YaHei UI"
+    $item.FontSize = 12
+    $item.Padding = New-Object System.Windows.Thickness 8, 5, 12, 5
+    if ($Checkable) {
+        $item.IsCheckable = $true
+    }
+    if ($SeparatorBefore) {
+        $item.Margin = New-Object System.Windows.Thickness 0, 4, 0, 0
+    }
+    if ($null -ne $OnClick) {
+        $item.Add_Click($OnClick)
+    }
+    return $item
+}
+
+function Initialize-WidgetContextMenu {
+    if ($null -eq $script:Window) {
+        return
+    }
+    $menu = New-Object System.Windows.Controls.ContextMenu
+    $menu.FontFamily = New-Object System.Windows.Media.FontFamily "Microsoft YaHei UI"
+    $menu.FontSize = 12
+    $menu.HasDropShadow = $false
+    if ($null -ne $script:WidgetBrushConverter) {
+        $menu.Background = $script:WidgetBrushConverter.ConvertFromString("#FFFCF9FF")
+        $menu.BorderBrush = $script:WidgetBrushConverter.ConvertFromString("#E0D8FA")
+        $menu.Foreground = $script:WidgetBrushConverter.ConvertFromString("#30356E")
+    }
+
+    $script:WidgetPinMenuItem = New-WidgetContextItem -Header "固定显示" -Checkable -OnClick { Toggle-WidgetPinned }
+    $refreshItem = New-WidgetContextItem -Header "立即刷新" -OnClick { Refresh-WidgetUsage }
+    $openItem = New-WidgetContextItem -Header "打开完整看板" -OnClick { Open-Dashboard }
+    $resetItem = New-WidgetContextItem -Header "重置位置" -Checkable:$false -SeparatorBefore -OnClick { Reset-WidgetPosition }
+    $exitItem = New-WidgetContextItem -Header "退出悬浮框" -OnClick { Exit-Widget }
+
+    $todayItem = New-WidgetContextItem -Header "统计今日" -Checkable -OnClick { Set-WidgetMode -Mode "today" }
+    $recentItem = New-WidgetContextItem -Header "统计最近 5 分钟" -Checkable -OnClick { Toggle-WidgetRecentMode }
+    $minutesItem = New-WidgetContextItem -Header "最近时长"
+    foreach ($preset in @($script:RecentMinutePresets)) {
+        $presetLabel = if ($preset -ge 60 -and ($preset % 60) -eq 0) { "$($preset / 60) 小时（$preset 分钟）" } else { "$preset 分钟" }
+        $presetItem = New-WidgetContextItem -Checkable -Header $presetLabel
+        $presetItem.Tag = $preset
+        $presetItem.Add_Click({ Set-WidgetRecentMinutes -Minutes ([int]$this.Tag) -Activate $true })
+        $minutesItem.Items.Add($presetItem) | Out-Null
+        $script:PresetItemRefs += @{ Minutes = $preset; Item = $presetItem; IsWpf = $true }
+    }
+    $customItem = New-WidgetContextItem -Header "自定义…" -OnClick { Show-WidgetMinutesDialog }
+    $minutesItem.Items.Add($customItem) | Out-Null
+
+    $script:ModeItemRefs += @{ Kind = "today"; Item = $todayItem; IsWpf = $true }
+    $script:ModeItemRefs += @{ Kind = "recent"; Item = $recentItem; IsWpf = $true }
+
+    $filterItem = New-WidgetContextItem -Header "模型筛选（可多选）"
+    $allFilterItem = New-WidgetContextItem -Header "全部模型" -Checkable
+    $allFilterItem.Tag = "all"
+    $allFilterItem.Add_Click({ Set-WidgetModelFilter -Filter "" })
+    $filterItem.Items.Add($allFilterItem) | Out-Null
+    $filterItem.Items.Add((New-Object System.Windows.Controls.Separator)) | Out-Null
+    $script:ModelFilterItemRefs += @{ Kind = "all"; Item = $allFilterItem; IsWpf = $true }
+    foreach ($family in @($script:WidgetModelFamilies)) {
+        $familyItem = New-WidgetContextItem -Checkable -Header (Get-WidgetModelFilterName -Family $family)
+        $familyItem.Tag = $family
+        $familyItem.Add_Click({ Toggle-WidgetModelFilter -Family ([string]$this.Tag) })
+        $filterItem.Items.Add($familyItem) | Out-Null
+        $script:ModelFilterItemRefs += @{ Kind = $family; Item = $familyItem; IsWpf = $true }
+    }
+
+    $menu.Items.Add($script:WidgetPinMenuItem) | Out-Null
+    $menu.Items.Add((New-Object System.Windows.Controls.Separator)) | Out-Null
+    $menu.Items.Add($todayItem) | Out-Null
+    $menu.Items.Add($recentItem) | Out-Null
+    $menu.Items.Add($minutesItem) | Out-Null
+    $menu.Items.Add($filterItem) | Out-Null
+    $menu.Items.Add((New-Object System.Windows.Controls.Separator)) | Out-Null
+    $menu.Items.Add($refreshItem) | Out-Null
+    $menu.Items.Add($openItem) | Out-Null
+    $menu.Items.Add((New-Object System.Windows.Controls.Separator)) | Out-Null
+    $menu.Items.Add($resetItem) | Out-Null
+    $menu.Items.Add($exitItem) | Out-Null
+    $menu.Add_Opened({ $script:MenuOpen = $true })
+    $menu.Add_Closed({
+        $script:MenuOpen = $false
+        if (-not $script:Settings.Pinned -and $script:Settings.Edge -ne "none") {
+            $script:HideDeadline = (Get-WidgetTickMilliseconds) + 650
+        }
+    })
+    $script:WidgetMenu = $menu
+    $script:Window.ContextMenu = $menu
+    Update-WidgetModeUi
+    Set-WidgetMascotState -Families $script:LastActiveFamilies
     Update-WidgetCue
 }
 
@@ -840,8 +1281,8 @@ function Initialize-WidgetWindow {
 <Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
         Title="CC Switch Usage Widget"
-        Width="192"
-        Height="52"
+        Width="168"
+        Height="58"
         WindowStyle="None"
         ResizeMode="NoResize"
         AllowsTransparency="True"
@@ -858,37 +1299,43 @@ function Initialize-WidgetWindow {
     <Border x:Name="Surface"
             Margin="0"
             CornerRadius="14"
-            Background="#D9152723"
-            BorderBrush="#806E8D86"
+            BorderBrush="#D9FFFFFF"
             BorderThickness="1"
             SnapsToDevicePixels="True">
-        <Grid Margin="9,6,8,6">
+        <Border.Background>
+            <RadialGradientBrush GradientOrigin="0.04,0.0" Center="0.04,0.0" RadiusX="1.35" RadiusY="1.9">
+                <GradientStop Color="#FAFFFFFF" Offset="0" />
+                <GradientStop Color="#F0EEF2FF" Offset="0.5" />
+                <GradientStop Color="#F4FFE7EA" Offset="1" />
+            </RadialGradientBrush>
+        </Border.Background>
+        <Grid Margin="8,5,7,5">
             <Grid.RowDefinitions>
-                <RowDefinition Height="22" />
-                <RowDefinition Height="16" />
+                <RowDefinition Height="24" />
+                <RowDefinition Height="*" />
             </Grid.RowDefinitions>
             <Rectangle Grid.RowSpan="2"
                        Height="1"
-                       Margin="16,1,16,0"
+                       Margin="12,0,12,0"
                        VerticalAlignment="Top"
-                       Fill="#40FFFFFF"
+                       Fill="#CCFFFFFF"
                        IsHitTestVisible="False" />
             <Grid Grid.Row="0">
                 <Grid.ColumnDefinitions>
-                    <ColumnDefinition Width="4" />
+                    <ColumnDefinition Width="5" />
                     <ColumnDefinition Width="*" />
                     <ColumnDefinition Width="Auto" />
                 </Grid.ColumnDefinitions>
                 <Rectangle x:Name="PinCue"
                            Grid.Column="0"
-                           Width="2"
-                           Height="12"
-                           RadiusX="1"
-                           RadiusY="1"
+                           Width="3"
+                           Height="14"
+                           RadiusX="1.5"
+                           RadiusY="1.5"
                            HorizontalAlignment="Left"
                            VerticalAlignment="Center"
-                           Fill="#71B8AA"
-                           Opacity="0.34"
+                           Fill="#8E9AF2"
+                           Opacity="0.55"
                            ToolTip="自动隐藏" />
                 <TextBlock x:Name="TokenText"
                            Grid.Column="1"
@@ -896,37 +1343,187 @@ function Initialize-WidgetWindow {
                            VerticalAlignment="Center"
                            FontSize="13"
                            FontWeight="SemiBold"
-                           Foreground="#F4F1E8"
-                           Text="Token 获取中"
+                           Foreground="#30356E"
+                           Text="获取中"
                            TextTrimming="CharacterEllipsis"
-                           AutomationProperties.Name="今日总 Token" />
-                <TextBlock x:Name="CacheText"
-                           Grid.Column="2"
-                           Margin="6,0,0,0"
-                           VerticalAlignment="Center"
-                           FontSize="11"
-                           FontWeight="SemiBold"
-                           Foreground="#A8CBC2"
-                           Text="缓存 —"
-                           TextTrimming="CharacterEllipsis"
-                           AutomationProperties.Name="今日缓存命中率" />
+                           AutomationProperties.Name="总 Token" />
+                <StackPanel Grid.Column="2"
+                            Margin="3,0,0,0"
+                            Orientation="Horizontal"
+                            VerticalAlignment="Center">
+                    <Border x:Name="MascotDs"
+                            Width="16"
+                            Height="16"
+                            CornerRadius="8"
+                            Background="#DCE8FF"
+                            BorderBrush="#FFFFFF"
+                            BorderThickness="1.5"
+                            Opacity="0.32"
+                            ToolTip="DeepSeek · 点击筛选">
+                        <Viewbox Stretch="Uniform">
+                            <Canvas Width="24" Height="24">
+                                <Ellipse Canvas.Left="2" Canvas.Top="2" Width="20" Height="21" Fill="#5B7AE6" />
+                                <Ellipse Canvas.Left="5.5" Canvas.Top="8.5" Width="13" Height="12.5" Fill="#FFEADF" />
+                                <Path Data="M3,12 C3,5.5 7,2.5 12,2.5 C17,2.5 21,5.5 21,12 C19,8.5 16.5,7.5 14,7.5 C14,9.5 12.5,10.5 11,10.5 C11,8.5 10.2,6.5 9.2,5.5 C8,8.5 6,10.5 3,12 Z" Fill="#5674E6" />
+                                <Path Data="M4,7.5 C6.5,1.5 17.5,1.5 20,7.5" Stroke="#FFFFFF" StrokeThickness="3" StrokeStartLineCap="Round" StrokeEndLineCap="Round" />
+                                <Ellipse Canvas.Left="7.3" Canvas.Top="13" Width="2.4" Height="3.2" Fill="#263A99" />
+                                <Ellipse Canvas.Left="14.3" Canvas.Top="13" Width="2.4" Height="3.2" Fill="#263A99" />
+                            </Canvas>
+                        </Viewbox>
+                    </Border>
+                    <Border x:Name="MascotClaude"
+                            Width="16"
+                            Height="16"
+                            Margin="-5,0,0,0"
+                            CornerRadius="8"
+                            Background="#FFE8D9"
+                            BorderBrush="#FFFFFF"
+                            BorderThickness="1.5"
+                            Opacity="0.32"
+                            ToolTip="Claude · 点击筛选">
+                        <Viewbox Stretch="Uniform">
+                            <Canvas Width="24" Height="24">
+                                <Ellipse Canvas.Left="2" Canvas.Top="2" Width="20" Height="21" Fill="#FF8A4C" />
+                                <Ellipse Canvas.Left="5.5" Canvas.Top="8.5" Width="13" Height="12.5" Fill="#FFEADF" />
+                                <Path Data="M3,12.5 C3,5.5 7,2.5 12,2.5 C17,2.5 21,5.5 21,12.5 C19,9 16,7.5 13.5,7.5 C13.5,9.5 12,10.5 10.5,10.5 C10.5,8.5 9.5,6.5 8.5,5.5 C7.2,8.5 5.5,10.5 3,12.5 Z" Fill="#F2743B" />
+                                <Ellipse Canvas.Left="15.5" Canvas.Top="1" Width="6.2" Height="6.2" Fill="#FFC857" />
+                                <Ellipse Canvas.Left="17.4" Canvas.Top="2.9" Width="2.4" Height="2.4" Fill="#E8931A" />
+                                <Ellipse Canvas.Left="7.3" Canvas.Top="13" Width="2.4" Height="3.2" Fill="#A8451C" />
+                                <Ellipse Canvas.Left="14.3" Canvas.Top="13" Width="2.4" Height="3.2" Fill="#A8451C" />
+                            </Canvas>
+                        </Viewbox>
+                    </Border>
+                    <Border x:Name="MascotGpt"
+                            Width="16"
+                            Height="16"
+                            Margin="-5,0,0,0"
+                            CornerRadius="8"
+                            Background="#E4D9FF"
+                            BorderBrush="#FFFFFF"
+                            BorderThickness="1.5"
+                            Opacity="0.32"
+                            ToolTip="GPT · 点击筛选">
+                        <Viewbox Stretch="Uniform">
+                            <Canvas Width="24" Height="24">
+                                <Path Data="M5.5,6.8 L6.8,1.2 L10.4,4 Z" Fill="#EFD7A6" />
+                                <Path Data="M18.5,6.8 L17.2,1.2 L13.6,4 Z" Fill="#EFD7A6" />
+                                <Ellipse Canvas.Left="2" Canvas.Top="3" Width="20" Height="20" Fill="#FCF9FF" Stroke="#C9B6F5" StrokeThickness="1.2" />
+                                <Ellipse Canvas.Left="5.5" Canvas.Top="9" Width="13" Height="12" Fill="#FFF0E8" />
+                                <Path Data="M3.5,13 C3.5,6.5 7,3.5 12,3.5 C17,3.5 20.5,6.5 20.5,13 C18.5,9.5 16,8.5 13.5,8.5 C13.5,10.5 12,11.5 10.5,11.5 C10.5,9.5 9.5,7.5 8.5,6.5 C7.2,9.5 5.5,11.5 3.5,13 Z" Fill="#FFFFFF" Stroke="#D6C8F8" StrokeThickness="0.8" />
+                                <Ellipse Canvas.Left="7.3" Canvas.Top="13.5" Width="2.4" Height="3.2" Fill="#8B6FE6" />
+                                <Ellipse Canvas.Left="14.3" Canvas.Top="13.5" Width="2.4" Height="3.2" Fill="#8B6FE6" />
+                            </Canvas>
+                        </Viewbox>
+                    </Border>
+                    <Border x:Name="MascotGrok"
+                            Width="16"
+                            Height="16"
+                            Margin="-5,0,0,0"
+                            CornerRadius="8"
+                            Background="#DADAE3"
+                            BorderBrush="#FFFFFF"
+                            BorderThickness="1.5"
+                            Opacity="0.32"
+                            ToolTip="Grok · 点击筛选">
+                        <Viewbox Stretch="Uniform">
+                            <Canvas Width="24" Height="24">
+                                <Ellipse Canvas.Left="2" Canvas.Top="2" Width="20" Height="21" Fill="#2B2B33" />
+                                <Ellipse Canvas.Left="5.5" Canvas.Top="8.5" Width="13" Height="12.5" Fill="#F4EDE6" />
+                                <Path Data="M3,12 C3,5.5 7,2.5 12,2.5 C17,2.5 21,5.5 21,12 C19,8.5 16.5,7.5 14,7.5 C14,9.5 12.5,10.5 11,10.5 C11,8.5 10.2,6.5 9.2,5.5 C8,8.5 6,10.5 3,12 Z" Fill="#1C1C24" />
+                                <Path Data="M6.5,11.2 L9.4,9.2 M17.5,11.2 L14.6,9.2" Stroke="#E8E8F2" StrokeThickness="1.6" StrokeStartLineCap="Round" StrokeEndLineCap="Round" />
+                                <Ellipse Canvas.Left="7.3" Canvas.Top="13" Width="2.4" Height="3.2" Fill="#1C1C24" />
+                                <Ellipse Canvas.Left="14.3" Canvas.Top="13" Width="2.4" Height="3.2" Fill="#1C1C24" />
+                            </Canvas>
+                        </Viewbox>
+                    </Border>
+                    <Border x:Name="MascotGemini"
+                            Width="16"
+                            Height="16"
+                            Margin="-5,0,0,0"
+                            CornerRadius="8"
+                            Background="#E6D8FF"
+                            BorderBrush="#FFFFFF"
+                            BorderThickness="1.5"
+                            Opacity="0.32"
+                            ToolTip="Gemini · 点击筛选">
+                        <Viewbox Stretch="Uniform">
+                            <Canvas Width="24" Height="24">
+                                <Ellipse Canvas.Left="2" Canvas.Top="2" Width="20" Height="21" Fill="#5B2E9E" />
+                                <Ellipse Canvas.Left="5.5" Canvas.Top="8.5" Width="13" Height="12.5" Fill="#FFEADF" />
+                                <Path Data="M3,12.5 C3,5.5 7,2.5 12,2.5 C17,2.5 21,5.5 21,12.5 C19,9 16,7.5 13.5,7.5 C13.5,9.5 12,10.5 10.5,10.5 C10.5,8.5 9.5,6.5 8.5,5.5 C7.2,8.5 5.5,10.5 3,12.5 Z" Fill="#7C3FD1" />
+                                <Path Data="M18.2,0.8 L19.3,3.1 L21.6,4.2 L19.3,5.3 L18.2,7.6 L17.1,5.3 L14.8,4.2 L17.1,3.1 Z" Fill="#FFE08A" />
+                                <Ellipse Canvas.Left="7.3" Canvas.Top="13" Width="2.4" Height="3.2" Fill="#3E1F7A" />
+                                <Ellipse Canvas.Left="14.3" Canvas.Top="13" Width="2.4" Height="3.2" Fill="#3E1F7A" />
+                            </Canvas>
+                        </Viewbox>
+                    </Border>
+                </StackPanel>
             </Grid>
-            <TextBlock x:Name="SecondaryText"
-                       Grid.Row="1"
-                       Margin="5,0,0,0"
-                       VerticalAlignment="Center"
-                       FontSize="10.5"
-                       FontWeight="SemiBold"
-                       Foreground="#EFAE54"
-                       Text="≈ ¥— · 正在连接本地看板"
-                       TextTrimming="CharacterEllipsis"
-                       AutomationProperties.Name="今日估算人民币费用" />
+            <Grid Grid.Row="1" Grid.Column="0" Grid.ColumnSpan="3" Margin="5,0,0,0">
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="*" />
+                    <ColumnDefinition Width="Auto" />
+                    <ColumnDefinition Width="Auto" />
+                </Grid.ColumnDefinitions>
+                <TextBlock x:Name="SecondaryText"
+                           Grid.Column="0"
+                           VerticalAlignment="Center"
+                           FontSize="10"
+                           FontWeight="SemiBold"
+                           Foreground="#E0705A"
+                           Text="≈ ¥— · 正在连接本地看板"
+                           TextTrimming="CharacterEllipsis"
+                           AutomationProperties.Name="估算人民币费用" />
+                <Border Grid.Column="1"
+                        Margin="3,0,0,0"
+                        Padding="3,0,3,1"
+                        VerticalAlignment="Center"
+                        CornerRadius="7"
+                        Background="#2E6C7DF0">
+                    <TextBlock x:Name="CacheText"
+                               VerticalAlignment="Center"
+                               FontSize="9.5"
+                               FontWeight="SemiBold"
+                               Foreground="#5560DC"
+                               Text="缓存 —"
+                               TextTrimming="CharacterEllipsis"
+                               AutomationProperties.Name="缓存命中率" />
+                </Border>
+                <Border x:Name="ModeBadgePill"
+                        Grid.Column="2"
+                        Margin="3,0,0,0"
+                        Padding="3,0,3,1"
+                        VerticalAlignment="Center"
+                        CornerRadius="7"
+                        Background="#2E6C7DF0">
+                    <TextBlock x:Name="ModeBadge"
+                               VerticalAlignment="Center"
+                               FontSize="9.5"
+                               FontWeight="SemiBold"
+                               Foreground="#5560DC"
+                               Text="今日"
+                               AutomationProperties.Name="统计范围" />
+                </Border>
+            </Grid>
         </Grid>
     </Border>
 </Window>
 "@
 
     $script:Window = [System.Windows.Markup.XamlReader]::Parse($xaml)
+    foreach ($controlName in $script:MascotDefinitions.Keys) {
+        $mascot = $script:Window.FindName($controlName)
+        if ($null -eq $mascot) {
+            continue
+        }
+        $mascot.Cursor = [System.Windows.Input.Cursors]::Hand
+        $mascot.Tag = $script:MascotDefinitions[$controlName].Family
+        $mascot.Add_MouseLeftButtonDown({
+            param($sender, $eventArgs)
+            $eventArgs.Handled = $true
+            Toggle-WidgetModelFilter -Family ([string]$sender.Tag)
+        })
+    }
     $script:Window.SizeToContent = [System.Windows.SizeToContent]::Manual
     $script:Window.MinWidth = $script:WidgetDefaultWidth
     $script:Window.MaxWidth = $script:WidgetDefaultWidth
@@ -1203,11 +1800,13 @@ namespace CcsWidgetNative {
 
     $script:Application = New-Object System.Windows.Application
     $script:Application.ShutdownMode = [System.Windows.ShutdownMode]::OnExplicitShutdown
+    $script:WidgetBrushConverter = New-Object System.Windows.Media.BrushConverter
     Initialize-WidgetWindow
     $script:Application.MainWindow = $script:Window
     $script:Window.Show()
     $script:Window.UpdateLayout()
     Enable-WidgetGlass
+    Initialize-WidgetContextMenu
     Write-WidgetLog `
         -Level "info" `
         -Message "window_layout requested=$($script:Window.Width)x$($script:Window.Height) actual=$($script:Window.ActualWidth)x$($script:Window.ActualHeight)"

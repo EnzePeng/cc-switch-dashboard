@@ -1,10 +1,13 @@
 ﻿Set-StrictMode -Version 2.0
 
 $script:WidgetInvariantCulture = [System.Globalization.CultureInfo]::InvariantCulture
-$script:WidgetDefaultWidth = 192.0
-$script:WidgetDefaultHeight = 52.0
+$script:WidgetDefaultWidth = 168.0
+$script:WidgetDefaultHeight = 58.0
 $script:WidgetRevealPixels = 20.0
-$script:WidgetDockThreshold = 40.0
+$script:WidgetDockThreshold = 8.0
+$script:WidgetMinRecentMinutes = 1
+$script:WidgetMaxRecentMinutes = 1440
+$script:WidgetDefaultRecentMinutes = 5
 
 function New-WidgetRect {
     param(
@@ -163,11 +166,29 @@ function ConvertFrom-WidgetUsageJson {
         }
     }
 
+    $activeFamilies = @()
+    if ($payload.PSObject.Properties["by_model"] -and $null -ne $payload.by_model) {
+        $activeFamilies = Get-WidgetActiveFamilies -Models $payload.by_model
+    }
+
     if (-not $payload.totals.PSObject.Properties["total_tokens"]) {
         throw "Usage response is missing totals.total_tokens."
     }
     if (-not $payload.totals.PSObject.Properties["cost_cny"]) {
         throw "Usage response is missing totals.cost_cny."
+    }
+
+    $optionalTotals = @{}
+    foreach ($field in @("request_count", "success_rate", "input_tokens", "output_tokens", "cache_read_tokens")) {
+        $optionalTotals[$field] = $null
+        if (
+            $payload.totals.PSObject.Properties[$field] -and
+            $null -ne $payload.totals.$field
+        ) {
+            $optionalTotals[$field] = ConvertTo-WidgetFiniteDouble `
+                -Value $payload.totals.$field `
+                -FieldName "totals.$field"
+        }
     }
 
     return [pscustomobject][ordered]@{
@@ -178,6 +199,12 @@ function ConvertFrom-WidgetUsageJson {
         CostCny = ConvertTo-WidgetFiniteDouble `
             -Value $payload.totals.cost_cny `
             -FieldName "totals.cost_cny"
+        RequestCount = $optionalTotals["request_count"]
+        SuccessRate = $optionalTotals["success_rate"]
+        InputTokens = $optionalTotals["input_tokens"]
+        OutputTokens = $optionalTotals["output_tokens"]
+        CacheReadTokens = $optionalTotals["cache_read_tokens"]
+        ActiveFamilies = $activeFamilies
         GeneratedAt = $generatedAt
         RateCny = $rateCny
         RateSource = $rateSource
@@ -299,6 +326,204 @@ function Get-WidgetRateToolTip {
     return $parts -join " · "
 }
 
+function Get-WidgetModelFamily {
+    param([string]$Model)
+
+    $name = ([string]$Model).ToLowerInvariant()
+    if ([string]::IsNullOrWhiteSpace($name)) {
+        return $null
+    }
+    if ($name.Contains("claude")) {
+        return "claude"
+    }
+    if ($name.Contains("deepseek") -or $name -eq "ds" -or $name.StartsWith("ds-") -or $name.StartsWith("ds_")) {
+        return "ds"
+    }
+    if (
+        $name.Contains("gpt") -or
+        $name.Contains("codex") -or
+        $name.Contains("chatgpt") -or
+        $name.Contains("openai")
+    ) {
+        return "gpt"
+    }
+    if ($name.Contains("grok")) {
+        return "grok"
+    }
+    if ($name.Contains("gemini")) {
+        return "gemini"
+    }
+    return $null
+}
+
+function Get-WidgetActiveFamilies {
+    param($Models)
+
+    $active = New-Object System.Collections.ArrayList
+    foreach ($model in @($Models)) {
+        if ($null -eq $model -or -not $model.PSObject.Properties["model"]) {
+            continue
+        }
+        $requests = 1.0
+        if ($model.PSObject.Properties["request_count"] -and $null -ne $model.request_count) {
+            try {
+                $requests = ConvertTo-WidgetFiniteDouble -Value $model.request_count -FieldName "by_model.request_count"
+            } catch {
+                $requests = 0.0
+            }
+        }
+        if ($requests -le 0) {
+            continue
+        }
+        $family = Get-WidgetModelFamily -Model ([string]$model.model)
+        if ($family -and -not $active.Contains($family)) {
+            [void]$active.Add($family)
+        }
+    }
+    return ,@($active.ToArray())
+}
+
+function Get-WidgetPeriodName {
+    param($Settings)
+
+    if (
+        $null -ne $Settings -and
+        $Settings.PSObject.Properties["Mode"] -and
+        [string]$Settings.Mode -eq "recent"
+    ) {
+        $minutes = $script:WidgetDefaultRecentMinutes
+        if ($Settings.PSObject.Properties["RecentMinutes"] -and $null -ne $Settings.RecentMinutes) {
+            $minutes = [int]$Settings.RecentMinutes
+        }
+        return "最近 $minutes 分钟"
+    }
+    return "今日"
+}
+
+function Get-WidgetModeLabel {
+    param($Settings)
+
+    if (
+        $null -ne $Settings -and
+        $Settings.PSObject.Properties["Mode"] -and
+        [string]$Settings.Mode -eq "recent"
+    ) {
+        $minutes = $script:WidgetDefaultRecentMinutes
+        if ($Settings.PSObject.Properties["RecentMinutes"] -and $null -ne $Settings.RecentMinutes) {
+            $minutes = [int]$Settings.RecentMinutes
+        }
+        if ($minutes -ge 60 -and ($minutes % 60) -eq 0) {
+            return "近$($minutes / 60)时"
+        }
+        return "近${minutes}分"
+    }
+    return "今日"
+}
+
+$script:WidgetModelFamilies = @("ds", "claude", "gpt", "grok", "gemini")
+$script:WidgetModelFamilyNames = @{
+    "ds" = "DeepSeek"
+    "claude" = "Claude"
+    "gpt" = "GPT"
+    "grok" = "Grok"
+    "gemini" = "Gemini"
+}
+
+function ConvertTo-WidgetModelFilterList {
+    param($Filter)
+
+    $selected = @()
+    foreach ($raw in @($Filter)) {
+        if ($null -eq $raw) {
+            continue
+        }
+        foreach ($part in ([string]$raw).Split(",")) {
+            $text = $part.Trim().ToLowerInvariant()
+            if ($text -eq "all" -or $text -eq "any") {
+                continue
+            }
+            if ($script:WidgetModelFamilies -contains $text -and ($selected -notcontains $text)) {
+                $selected += $text
+            }
+        }
+    }
+    $ordered = @()
+    foreach ($family in $script:WidgetModelFamilies) {
+        if ($selected -contains $family) {
+            $ordered += $family
+        }
+    }
+    return ($ordered -join ",")
+}
+
+function Get-WidgetModelFilterFamilies {
+    param($Filter)
+
+    $normalized = ConvertTo-WidgetModelFilterList -Filter $Filter
+    if ([string]::IsNullOrWhiteSpace($normalized)) {
+        return @()
+    }
+    return @($normalized.Split(","))
+}
+
+function Get-WidgetModelFilterName {
+    param([string]$Family)
+
+    $key = ([string]$Family).Trim().ToLowerInvariant()
+    if ($script:WidgetModelFamilyNames.ContainsKey($key)) {
+        return $script:WidgetModelFamilyNames[$key]
+    }
+    return ""
+}
+
+function Get-WidgetModelFilterLabel {
+    param($Filter)
+
+    $names = @()
+    foreach ($family in @(Get-WidgetModelFilterFamilies -Filter $Filter)) {
+        $name = Get-WidgetModelFilterName -Family $family
+        if ($name) {
+            $names += $name
+        }
+    }
+    return ($names -join " + ")
+}
+
+function Get-WidgetDetailToolTip {
+    param(
+        $Usage,
+        [string]$Prefix = "今日用量"
+    )
+
+    if ($null -eq $Usage) {
+        return $null
+    }
+    $parts = @()
+    if ($null -ne $Usage.PSObject.Properties["RequestCount"] -and $null -ne $Usage.RequestCount) {
+        $requests = [math]::Round([double]$Usage.RequestCount).ToString(
+            "N0",
+            [System.Globalization.CultureInfo]::GetCultureInfo("en-US")
+        )
+        $parts += "$requests 次请求"
+    }
+    if ($null -ne $Usage.PSObject.Properties["SuccessRate"] -and $null -ne $Usage.SuccessRate) {
+        $parts += "成功率 $(Format-WidgetPercent -Value $Usage.SuccessRate)"
+    }
+    if ($null -ne $Usage.PSObject.Properties["InputTokens"] -and $null -ne $Usage.InputTokens) {
+        $parts += "输入 $(Format-WidgetTokenAmount -Value $Usage.InputTokens)"
+    }
+    if ($null -ne $Usage.PSObject.Properties["OutputTokens"] -and $null -ne $Usage.OutputTokens) {
+        $parts += "输出 $(Format-WidgetTokenAmount -Value $Usage.OutputTokens)"
+    }
+    if ($null -ne $Usage.PSObject.Properties["CacheReadTokens"] -and $null -ne $Usage.CacheReadTokens) {
+        $parts += "缓存读取 $(Format-WidgetTokenAmount -Value $Usage.CacheReadTokens)"
+    }
+    if ($parts.Count -eq 0) {
+        return $null
+    }
+    return "$Prefix：$($parts -join ' · ')"
+}
+
 function Get-WidgetDisplayRows {
     param(
         [ValidateSet("loading", "offline", "error", "data")]
@@ -344,6 +569,9 @@ function Get-DefaultWidgetSettings {
         Top = $null
         ScreenDeviceName = $null
         ScreenBounds = $null
+        Mode = "today"
+        RecentMinutes = $script:WidgetDefaultRecentMinutes
+        ModelFilter = ""
     }
 }
 
@@ -380,6 +608,21 @@ function Normalize-WidgetSettings {
     }
     if ($Settings.PSObject.Properties["ScreenBounds"] -and $Settings.ScreenBounds) {
         $normalized.ScreenBounds = [string]$Settings.ScreenBounds
+    }
+    if ($Settings.PSObject.Properties["Mode"] -and [string]$Settings.Mode -in @("today", "recent")) {
+        $normalized.Mode = [string]$Settings.Mode
+    }
+    if ($Settings.PSObject.Properties["ModelFilter"] -and $null -ne $Settings.ModelFilter) {
+        $normalized.ModelFilter = ConvertTo-WidgetModelFilterList -Filter $Settings.ModelFilter
+    }
+    if ($Settings.PSObject.Properties["RecentMinutes"] -and $null -ne $Settings.RecentMinutes) {
+        $minutes = 0
+        if ([int]::TryParse([string]$Settings.RecentMinutes, [ref]$minutes)) {
+            $normalized.RecentMinutes = [int][math]::Min(
+                $script:WidgetMaxRecentMinutes,
+                [math]::Max($script:WidgetMinRecentMinutes, $minutes)
+            )
+        }
     }
     return $normalized
 }
@@ -555,20 +798,7 @@ function Resolve-WidgetDockEdge {
         return $rectEdge
     }
 
-    if ($Pinned) {
-        if ($ReleasePoint) {
-            return Get-WidgetNearestEdgeFromPoint `
-                -Point $ReleasePoint `
-                -WorkingArea $WorkingArea `
-                -Threshold $threshold `
-                -Force
-        }
-        return Get-WidgetNearestEdge `
-            -Rect $Rect `
-            -WorkingArea $WorkingArea `
-            -Threshold $threshold `
-            -Force
-    }
+    # Pinned widgets are no longer force-snapped to the closest edge; a small gap stays floating.
     return "none"
 }
 
@@ -779,10 +1009,6 @@ function Resolve-WidgetPlacement {
     $area = $screen.WorkingArea
     $edge = $normalized.Edge
 
-    if ($normalized.Pinned -and $edge -eq "none") {
-        $edge = "right"
-    }
-
     $fullLeft = $normalized.Left
     $fullTop = $normalized.Top
     if ($null -eq $fullLeft -or $null -eq $fullTop) {
@@ -851,6 +1077,9 @@ function Resolve-WidgetPlacement {
         Top = [double]$fullTop
         ScreenDeviceName = [string]$screen.DeviceName
         ScreenBounds = $screenBounds
+        Mode = [string]$normalized.Mode
+        RecentMinutes = [int]$normalized.RecentMinutes
+        ModelFilter = [string]$normalized.ModelFilter
     }
 
     return [pscustomobject][ordered]@{

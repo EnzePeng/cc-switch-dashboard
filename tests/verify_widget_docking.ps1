@@ -332,8 +332,8 @@ $initialSettings = [pscustomobject][ordered]@{
     Version = 1
     Pinned = $false
     Edge = "none"
-    Left = $primary.WorkingArea.Left + (($primary.WorkingArea.Width - 192) / 2)
-    Top = $primary.WorkingArea.Top + (($primary.WorkingArea.Height - 52) / 2)
+    Left = $primary.WorkingArea.Left + (($primary.WorkingArea.Width - 168) / 2)
+    Top = $primary.WorkingArea.Top + (($primary.WorkingArea.Height - 58) / 2)
     ScreenDeviceName = $primary.DeviceName
     ScreenBounds = "{0},{1},{2},{3}" -f `
         $primary.Bounds.Left, `

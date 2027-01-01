@@ -21,9 +21,37 @@
 - 排名、占比和进度条会随模型排序指标同步切换。
 - 默认跟随 CC Switch 的自动或手动 USD/CNY 汇率，设置变化会在下一次 API 刷新时生效。
 - 浏览器只保存用户明确提交的手动覆盖；恢复后重新使用 CC Switch 当前汇率。
-- 移动端优先布局，无横向滚动；SVG 图表无需悬停，并适配减少动画设置。
+- 移动端优先布局，无横向滚动；模型用量紧跟概览，应用分布并列，每日趋势在下方全宽展示。
+- 柔系粉彩「马卡龙」界面：淡紫—天空蓝渐变底、星点纹理、毛玻璃卡片、圆角胶囊按钮和 Q 版小鲸鱼女仆吉祥物。
+- SVG 图表无需悬停，并适配减少动画设置。
 - 加载、空数据、参数错误和数据库连接错误状态。
-- 独立的 Windows WPF 浮动组件，置顶、可拖动、四边停靠、自动隐藏和托盘菜单。
+- 独立的 Windows WPF 浮动组件，置顶、可拖动、四边停靠、自动隐藏、右键菜单和托盘菜单。
+
+## 界面预览
+
+### Windows 悬浮框
+
+<p align="center">
+  <img src="verification/widget-compact-closeup.png" alt="Windows 悬浮框" width="360">
+</p>
+
+### 手机看板
+
+<p align="center">
+  <img src="verification/mobile-viewport.png" alt="手机用量看板" width="360">
+</p>
+
+### 桌面看板
+
+<p align="center">
+  <img src="verification/desktop.png" alt="桌面用量看板" width="960">
+</p>
+
+### 悬浮框多模型筛选
+
+<p align="center">
+  <img src="verification/widget-filter-multi.png" alt="悬浮框多模型筛选" width="360">
+</p>
 
 ## 持久运行（推荐）
 
@@ -127,23 +155,46 @@ Get-ScheduledTask -TaskName CCSwitchUsageDashboard |
 Electron 或其他第三方运行时。发布后的入口位于
 `%LOCALAPPDATA%\CCSwitchUsageWidget\app`，并通过独立的按需计划任务
 `CCSwitchUsageWidget` 启动。它不会修改或停止已有的 `CCSwitchUsageDashboard`
-Web 服务任务。组件目标尺寸为 `192×52` 逻辑像素，采用 Obsidian frost 玻璃 HUD、暖色费用和
-紧凑的双行排版，四个表面圆角为 `14` 像素。窗口优先请求 Windows acrylic 桌面模糊；
-系统不支持时自动退回高对比半透明深色表面。玻璃表面直接铺满窗口，不再额外套灰色外框；
-文字和 1px 冷色边框始终保留可读对比。
+Web 服务任务。组件目标尺寸为更窄的 `168×58` 逻辑像素，采用奶白柔光玻璃（淡紫径向渐变 +
+长春花蓝强调色 + 珊瑚色费用）的紧凑双行排版，四个表面圆角为 `14` 像素。窗口优先请求
+Windows acrylic 桌面模糊（浅色乳白紫着色）；系统不支持时自动退回接近不透明的奶白表面。
+玻璃表面直接铺满窗口，不再额外套灰色外框；文字和 1px 白色边框始终保留可读对比。
 
 组件表面固定为两行：
 
-- 第一行：今天总 Token 与缓存命中率，例如 `Token 1.23 亿 · 缓存 96.1%`。
-- 第二行：直接使用 API 已按 CC Switch 当前默认汇率换算的估算费用，例如 `≈ ¥23.48`。
+- 第一行：总 Token 数值（不再显示 “Token” 字样，例如 `2.43 亿`），右侧并排五个小圆头像
+  表示模型家族——蓝色鲸鱼女仆 = DeepSeek，橙色向日葵 = Claude，白紫小龙 = GPT，
+  黑色猫耳 = Grok，深紫星芒 = Gemini。当前统计范围内有请求的头像为全彩，未使用的淡出，
+  悬停可看到名称与状态。
+- 第二行：估算人民币费用（例如 `≈ ¥67.12`）、缓存命中率胶囊（例如 `缓存 97.2%`）
+  以及当前统计范围徽标（`今日` 或 `近5分` / `近1时` 等）。
 
-统计日期始终是 Asia/Shanghai 的今天，不继承浏览器当前选择的周期。组件每 30 秒自动
-读取 `http://127.0.0.1:8787/api/usage?start=今天&end=今天`，使用响应中的
-`totals.total_tokens`、`totals.cache_hit_rate` 和 `totals.cost_cny`。CNY 金额是估算值，
-不是供应商账单。组件不会发送固定 `rate` 参数，因此 CC Switch 设置变化后，下一次刷新会
-自动采用后端解析出的新汇率。紧凑的第二行不额外堆叠来源文案；将指针停留在金额上可看到
-`conversion.usd_to_cny`、CC Switch/备用/覆盖来源、提供商和回退警告。当前汇率与来源也会
-写入组件 `runtime.json` 并输出到 `widget.log`，供只读核验。
+**点击头像即可按模型筛选（可多选）**：点一下某个头像，只统计该家族的模型；再点其他头像
+可叠加（例如 DeepSeek + Claude），选中项带长春花蓝描边、未选项淡出，再点一次已选中的
+头像或选择菜单里的“全部模型”即可取消。筛选状态保存在 `settings.json` 的
+`ModelFilter`（例如 `ds,claude`），刷新请求会带上 `&family=ds,claude`，看板 API 只返回
+这些家族对应的 totals、by_model 与趋势桶，费用/缓存/请求数明细也随之筛选。右键菜单和托盘
+菜单的“模型筛选（可多选）”子菜单提供同样的勾选项。
+
+默认统计范围是 Asia/Shanghai 的今天，可在右键菜单切换为“最近 N 分钟”（默认 5 分钟，
+预设 1 / 5 / 10 / 15 / 30 / 60 分钟，“自定义…”可输入 1–1440 的任意分钟数）。
+今日模式每 30 秒读取 `http://127.0.0.1:8787/api/usage?start=今天&end=今天`；
+最近模式读取 `/api/usage?window=<N>m`（后端按分钟数自动选择 30 秒 / 1 分钟 / 2–10 分钟 /
+15 分钟 / 30 分钟 / 1 小时的桶粒度，10 分钟内每 30 秒刷新、1 小时内每 60 秒、更久每 300 秒）。
+使用响应中的 `totals.total_tokens`、`totals.cache_hit_rate`、`totals.cost_cny` 和
+`by_model`；启用模型筛选时额外附带 `family=<家族列表>` 参数。CNY 金额是估算值，不是供应商账单。组件不会发送固定 `rate` 参数，因此
+CC Switch 设置变化后，下一次刷新会自动采用后端解析出的新汇率。紧凑的第二行不额外堆叠
+来源文案；将指针停留在金额上可看到 `conversion.usd_to_cny`、CC Switch/备用/覆盖来源、
+提供商和回退警告；停留在 Token 或缓存上可看到当前统计范围的请求数、成功率、输入/输出
+Token 和缓存读取量（来自 `totals` 的 `request_count`、`success_rate`、`input_tokens`、
+`output_tokens`、`cache_read_tokens`，缺省时自动省略）。当前汇率、来源、模式、正在使用
+的模型家族与模型筛选（`modelFilter`）也会写入组件 `runtime.json` 并输出到 `widget.log`，
+供只读核验。
+
+在悬浮框上右键可直接打开菜单：固定显示、统计今日、统计最近 N 分钟、最近时长（预设分钟数
+与自定义）、模型筛选（可多选：全部模型 / DeepSeek / Claude / GPT / Grok / Gemini）、
+立即刷新、打开完整看板、重置位置、退出悬浮框；托盘图标菜单提供同样的选项。
+双击悬浮框打开完整看板。鼠标悬停时将恢复到窗口内的停靠位置，移开后自动贴边隐藏。
 
 ### 发布、安装与启动
 
@@ -182,9 +233,10 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass `
 
 - 首次启动默认显示为屏幕右侧居中的浮动窗口；拖到屏幕边缘后进入停靠与自动隐藏流程。
 - 在组件任意位置按住左键拖动；拖动不会误触发双击。
-- 拖到任意屏幕工作区的左、右、上、下边缘附近会停靠，并保留沿边缘的位置。吸附判断
-  使用鼠标释放点、释放点所在显示器的工作区，以及按窗口 DPI 缩放后的阈值；任务栏上方
-  和跨显示器接缝也会进入对应的停靠边。
+- 拖到任意屏幕工作区的左、右、上、下边缘非常近的位置（8 逻辑像素以内，随 DPI 缩放）
+  才会停靠，并保留沿边缘的位置；离边缘还有一条缝（超过阈值）时保持自由浮动、不会强制
+  吸附。吸附判断使用鼠标释放点、释放点所在显示器的工作区；任务栏上方和跨显示器接缝也会
+  进入对应的停靠边。固定显示（置顶）也不会再把窗口强制拉回最近的边。
 - 未固定时，停靠后会在指针离开时自动隐藏，只留下约 20 像素的窗口边缘作为抓取区。
   指针进入抓取区后完整显示。
 - 托盘勾选“固定显示”后，组件保持完整显示并继续置顶；取消勾选恢复自动隐藏。
@@ -393,8 +445,20 @@ Invoke-RestMethod `
 
 ### 滚动窗口：`GET /api/usage?window=5m`
 
-`window` 严格支持 `5m` 和 `1h`，不能与 `start` 或 `end` 同时使用。无效窗口返回
-`400 invalid_window`，参数冲突返回 `400 conflicting_parameters`。
+`window` 支持 `5m`、`1h` 以及 1 到 1440 分钟的 `<N>m`（例如 `15m`、`60m`），不能与
+`start` 或 `end` 同时使用。无效窗口返回 `400 invalid_window`，参数冲突返回
+`400 conflicting_parameters`。
+
+### 模型家族筛选：`family=ds,claude`
+
+`/api/usage` 的日历模式与滚动模式都支持可选的 `family` 参数，取值为 `ds`（DeepSeek）、
+`claude`、`gpt`、`grok`、`gemini`，可用逗号分隔多选（也接受 `deepseek` 别名与 `all`
+表示全部）。模型名匹配规则：包含 `claude` → claude；包含 `deepseek`、等于 `ds` 或以
+`ds-` / `ds_` 开头 → ds；包含 `gpt` / `codex` / `chatgpt` / `openai` → gpt；包含
+`grok` → grok；包含 `gemini` → gemini（按此优先级取第一个命中的家族）；其他模型不归入
+任何家族。响应中的 `filter.model_families` 回显生效的家族列表（全部时为 `[]`），
+`totals`、`by_model`、`by_app_type`、`daily` / `trend.buckets` 都只包含筛选后的记录。
+无效家族返回 `400 invalid_family`。
 
 ```powershell
 Invoke-RestMethod "http://127.0.0.1:8787/api/usage?window=5m"
@@ -501,6 +565,7 @@ CC Switch 来源、显式覆盖请求和“恢复 CC Switch”流程。
 - 桌面最近 1 小时滚动窗口：`verification/rolling-1h-desktop.png`
 - 浮动组件置顶覆盖在桌面窗口上：`verification/widget-desktop-over-window.png`
 - 紧凑 HUD 近景：`verification/widget-compact-closeup.png`
+- 悬浮框多模型筛选：`verification/widget-filter-multi.png`
 - 浮动组件自动隐藏后的完整桌面：`verification/widget-desktop-auto-hidden.png`
 - 右边缘自动隐藏抓取区特写：`verification/widget-auto-hidden-right.png`
 - 四边 Win32 拖动与自动隐藏结果：`verification/widget-docking-result.json`
