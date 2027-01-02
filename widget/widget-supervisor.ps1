@@ -159,6 +159,8 @@ function Write-SupervisorRuntime {
         [string]$ProcessName,
         [bool]$AutoFollow,
         [bool]$TargetRunning,
+        [bool]$ManualHidden,
+        [bool]$FullShutdown,
         [array]$TargetProcessIds,
         [array]$WidgetProcessIds,
         [string]$WidgetTaskState,
@@ -175,6 +177,8 @@ function Write-SupervisorRuntime {
             updatedAt = (Get-Date).ToUniversalTime().ToString("o")
             processName = $ProcessName
             autoFollow = $AutoFollow
+            manualHidden = $ManualHidden
+            fullShutdown = $FullShutdown
             targetRunning = $TargetRunning
             targetProcessIds = @($TargetProcessIds)
             widgetRunning = ($WidgetProcessIds.Count -gt 0)
@@ -230,7 +234,9 @@ try {
             -SupervisorRunning $true `
             -TargetRunning ($targetProcesses.Count -gt 0) `
             -WidgetProcessCount $widgetProcesses.Count `
-            -WidgetTaskRunning ($widgetTaskState -eq "Running")
+            -WidgetTaskRunning ($widgetTaskState -eq "Running") `
+            -ManualHidden ([bool]$settings.ManualHidden) `
+            -FullShutdown ([bool]$settings.FullShutdown)
 
         switch ($action) {
             "start-widget" {
@@ -252,11 +258,16 @@ try {
 
         $summary = (
             "auto=$($settings.AutoFollow) process=$processName " +
+            "manual_hidden=$($settings.ManualHidden) shutdown=$($settings.FullShutdown) " +
             "target=$($targetProcesses.Count) widget=$($widgetProcesses.Count) " +
             "task=$widgetTaskState action=$action"
         )
-        $runtimeState = if (-not $settings.AutoFollow) {
+        $runtimeState = if ($settings.FullShutdown) {
+            "shutdown"
+        } elseif (-not $settings.AutoFollow) {
             "disabled"
+        } elseif ($settings.ManualHidden) {
+            "manual-hidden"
         } elseif ($targetProcesses.Count -gt 0) {
             "following"
         } else {
@@ -266,6 +277,8 @@ try {
             -State $runtimeState `
             -ProcessName $processName `
             -AutoFollow ([bool]$settings.AutoFollow) `
+            -ManualHidden ([bool]$settings.ManualHidden) `
+            -FullShutdown ([bool]$settings.FullShutdown) `
             -TargetRunning ($targetProcesses.Count -gt 0) `
             -TargetProcessIds @($targetProcesses | ForEach-Object { [int]$_.Id }) `
             -WidgetProcessIds @($widgetProcesses | ForEach-Object { [int]$_.ProcessId }) `

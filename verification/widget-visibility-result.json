@@ -1,0 +1,206 @@
+﻿{
+    "passed":  true,
+    "timestamp":  "2027-01-02T11:36:10.7301829Z",
+    "realCcSwitchTouched":  false,
+    "checks":  {
+                   "hideLeavesDashboardHealthy":  true,
+                   "hideLeavesSupervisorRunning":  true,
+                   "hideKeepsTrayProcessAlive":  true,
+                   "hideHasNoVisibleWidget":  true,
+                   "hidePersistsAcrossPoll":  true,
+                   "showRestoresOneWidget":  true,
+                   "fullShutdownStopsTasks":  true,
+                   "fullShutdownStopsProcesses":  true,
+                   "restartRestoresSystem":  true,
+                   "zeroVisibleConsoles":  true
+               },
+    "status":  {
+                   "status":  "running-task-managed",
+                   "taskName":  "CCSwitchUsageWidgetSupervisor",
+                   "task":  {
+                                "installed":  true,
+                                "state":  "Running",
+                                "lastRunTime":  "2027-01-02T19:35:07.0000000+08:00",
+                                "lastTaskResult":  267009,
+                                "nextRunTime":  null,
+                                "automaticTrigger":  true
+                            },
+                   "process":  {
+                                   "processId":  18216,
+                                   "parentProcessId":  18532,
+                                   "name":  "powershell.exe",
+                                   "commandLine":  "\"C:\\WINDOWS\\System32\\WindowsPowerShell\\v1.0\\powershell.exe\" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File C:\\Users\\xiaoxin\\AppData\\Local\\CCSwitchUsageWidget\\app\\widget-supervisor.ps1 -TaskHost"
+                               },
+                   "processLineage":  [
+                                          {
+                                              "processId":  18216,
+                                              "parentProcessId":  18532,
+                                              "name":  "powershell.exe",
+                                              "commandLine":  "\"C:\\WINDOWS\\System32\\WindowsPowerShell\\v1.0\\powershell.exe\" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File C:\\Users\\xiaoxin\\AppData\\Local\\CCSwitchUsageWidget\\app\\widget-supervisor.ps1 -TaskHost"
+                                          },
+                                          {
+                                              "processId":  18532,
+                                              "parentProcessId":  3392,
+                                              "name":  "hidden-launcher.exe",
+                                              "commandLine":  "\"C:\\Users\\xiaoxin\\AppData\\Local\\CCSwitchUsageWidget\\app\\hidden-launcher.exe\" supervisor"
+                                          },
+                                          {
+                                              "processId":  3392,
+                                              "parentProcessId":  2068,
+                                              "name":  "svchost.exe",
+                                              "commandLine":  null
+                                          },
+                                          {
+                                              "processId":  2068,
+                                              "parentProcessId":  1360,
+                                              "name":  "services.exe",
+                                              "commandLine":  null
+                                          },
+                                          {
+                                              "processId":  1360,
+                                              "parentProcessId":  1684,
+                                              "name":  "wininit.exe",
+                                              "commandLine":  null
+                                          },
+                                          {
+                                              "processId":  1684,
+                                              "parentProcessId":  2044,
+                                              "name":  "winlogon.exe",
+                                              "commandLine":  null
+                                          }
+                                      ],
+                   "managedByTaskScheduler":  true,
+                   "taskSchedulerAncestor":  true,
+                   "autoFollow":  true,
+                   "manualHidden":  false,
+                   "fullShutdown":  false,
+                   "processName":  "cc-switch",
+                   "targetProcesses":  [
+                                           {
+                                               "processId":  27012,
+                                               "processName":  "cc-switch"
+                                           }
+                                       ],
+                   "widgetProcessCount":  1,
+                   "widgetTaskRunning":  true,
+                   "followState":  "following",
+                   "recommendedAction":  "none",
+                   "runtime":  {
+                                   "app":  "CCSwitchUsageWidgetSupervisor",
+                                   "state":  "following",
+                                   "pid":  18216,
+                                   "taskHost":  true,
+                                   "updatedAt":  "2027-01-02T11:36:22.2193064Z",
+                                   "processName":  "cc-switch",
+                                   "autoFollow":  true,
+                                   "manualHidden":  false,
+                                   "fullShutdown":  false,
+                                   "targetRunning":  true,
+                                   "targetProcessIds":  [
+                                                            27012
+                                                        ],
+                                   "widgetRunning":  true,
+                                   "widgetProcessIds":  [
+                                                            39928
+                                                        ],
+                                   "widgetTaskState":  "Running",
+                                   "action":  "none"
+                               },
+                   "launcher":  "C:\\Users\\xiaoxin\\AppData\\Local\\CCSwitchUsageWidget\\app\\hidden-launcher.exe",
+                   "launchMode":  "winexe-create-no-window",
+                   "launcherSubsystem":  2,
+                   "windowsGuiSubsystem":  true,
+                   "createNoWindow":  true,
+                   "lifecycleProcessCount":  9,
+                   "consoleHostProcessCount":  3,
+                   "helperVisibleWindowCount":  0,
+                   "visibleConsoleWindowCount":  0,
+                   "visibleWidgetWindowCount":  1,
+                   "visibleConsoleWindows":  [
+
+                                             ],
+                   "lifecycleProcesses":  [
+                                              {
+                                                  "processId":  24372,
+                                                  "parentProcessId":  3392,
+                                                  "name":  "hidden-launcher.exe",
+                                                  "role":  "dashboard-launcher",
+                                                  "mainWindowHandle":  0,
+                                                  "mainWindowVisible":  false,
+                                                  "commandLine":  "\"C:\\Users\\xiaoxin\\AppData\\Local\\CCSwitchDashboard\\bin\\hidden-launcher.exe\" dashboard-run \"C:\\Users\\xiaoxin\\orca\\workspaces\\cc-switch-dashboard\\mobile-usage-dashboard\\manage-dashboard.ps1\" 8787 \"0.0.0.0\""
+                                              },
+                                              {
+                                                  "processId":  31496,
+                                                  "parentProcessId":  24372,
+                                                  "name":  "powershell.exe",
+                                                  "role":  "dashboard-runner",
+                                                  "mainWindowHandle":  0,
+                                                  "mainWindowVisible":  false,
+                                                  "commandLine":  "\"C:\\WINDOWS\\System32\\WindowsPowerShell\\v1.0\\powershell.exe\" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File C:\\Users\\xiaoxin\\orca\\workspaces\\cc-switch-dashboard\\mobile-usage-dashboard\\manage-dashboard.ps1 -Action run -Port 8787 -BindHost 0.0.0.0"
+                                              },
+                                              {
+                                                  "processId":  18532,
+                                                  "parentProcessId":  3392,
+                                                  "name":  "hidden-launcher.exe",
+                                                  "role":  "supervisor-launcher",
+                                                  "mainWindowHandle":  0,
+                                                  "mainWindowVisible":  false,
+                                                  "commandLine":  "\"C:\\Users\\xiaoxin\\AppData\\Local\\CCSwitchUsageWidget\\app\\hidden-launcher.exe\" supervisor"
+                                              },
+                                              {
+                                                  "processId":  18216,
+                                                  "parentProcessId":  18532,
+                                                  "name":  "powershell.exe",
+                                                  "role":  "supervisor",
+                                                  "mainWindowHandle":  0,
+                                                  "mainWindowVisible":  false,
+                                                  "commandLine":  "\"C:\\WINDOWS\\System32\\WindowsPowerShell\\v1.0\\powershell.exe\" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File C:\\Users\\xiaoxin\\AppData\\Local\\CCSwitchUsageWidget\\app\\widget-supervisor.ps1 -TaskHost"
+                                              },
+                                              {
+                                                  "processId":  37452,
+                                                  "parentProcessId":  3392,
+                                                  "name":  "hidden-launcher.exe",
+                                                  "role":  "widget-launcher",
+                                                  "mainWindowHandle":  0,
+                                                  "mainWindowVisible":  false,
+                                                  "commandLine":  "\"C:\\Users\\xiaoxin\\AppData\\Local\\CCSwitchUsageWidget\\app\\hidden-launcher.exe\" widget"
+                                              },
+                                              {
+                                                  "processId":  39928,
+                                                  "parentProcessId":  37452,
+                                                  "name":  "powershell.exe",
+                                                  "role":  "widget-host",
+                                                  "mainWindowHandle":  0,
+                                                  "mainWindowVisible":  false,
+                                                  "commandLine":  "\"C:\\WINDOWS\\System32\\WindowsPowerShell\\v1.0\\powershell.exe\" -NoProfile -NonInteractive -STA -ExecutionPolicy Bypass -File C:\\Users\\xiaoxin\\AppData\\Local\\CCSwitchUsageWidget\\app\\widget.ps1 -TaskHost"
+                                              },
+                                              {
+                                                  "processId":  41904,
+                                                  "parentProcessId":  31496,
+                                                  "name":  "conhost.exe",
+                                                  "role":  "console-host",
+                                                  "mainWindowHandle":  0,
+                                                  "mainWindowVisible":  false,
+                                                  "commandLine":  "\\??\\C:\\WINDOWS\\system32\\conhost.exe 0x4"
+                                              },
+                                              {
+                                                  "processId":  17756,
+                                                  "parentProcessId":  18216,
+                                                  "name":  "conhost.exe",
+                                                  "role":  "console-host",
+                                                  "mainWindowHandle":  0,
+                                                  "mainWindowVisible":  false,
+                                                  "commandLine":  "\\??\\C:\\WINDOWS\\system32\\conhost.exe 0x4"
+                                              },
+                                              {
+                                                  "processId":  26388,
+                                                  "parentProcessId":  39928,
+                                                  "name":  "conhost.exe",
+                                                  "role":  "console-host",
+                                                  "mainWindowHandle":  0,
+                                                  "mainWindowVisible":  false,
+                                                  "commandLine":  "\\??\\C:\\WINDOWS\\system32\\conhost.exe 0x4"
+                                              }
+                                          ]
+               }
+}

@@ -66,6 +66,8 @@ try {
     $defaultLifecycle = Get-DefaultLifecycleSettings
     Assert-WidgetEqual $defaultLifecycle.AutoFollow $true "auto-follow default"
     Assert-WidgetEqual $defaultLifecycle.ProcessName "cc-switch" "default process"
+    Assert-WidgetEqual $defaultLifecycle.ManualHidden $false "manual hidden default"
+    Assert-WidgetEqual $defaultLifecycle.FullShutdown $false "full shutdown default"
     Assert-WidgetEqual `
         (Normalize-LifecycleProcessName -ProcessName "CC-Switch.EXE") `
         "cc-switch" `
@@ -104,6 +106,18 @@ try {
         (Get-LifecycleAction -AutoFollow $true -SupervisorRunning $true -TargetRunning $false -WidgetProcessCount 0 -WidgetTaskRunning $false) `
         "none" `
         "target closed steady state"
+    Assert-WidgetEqual `
+        (Get-LifecycleAction -AutoFollow $true -SupervisorRunning $true -TargetRunning $true -WidgetProcessCount 0 -WidgetTaskRunning $false -ManualHidden $true) `
+        "none" `
+        "manual hidden suppresses relaunch"
+    Assert-WidgetEqual `
+        (Get-LifecycleAction -AutoFollow $true -SupervisorRunning $true -TargetRunning $true -WidgetProcessCount 1 -WidgetTaskRunning $true -ManualHidden $true) `
+        "none" `
+        "manual hidden keeps tray process alive"
+    Assert-WidgetEqual `
+        (Get-LifecycleAction -AutoFollow $true -SupervisorRunning $true -TargetRunning $true -WidgetProcessCount 1 -WidgetTaskRunning $true -FullShutdown $true) `
+        "idle" `
+        "full shutdown suppresses all lifecycle actions"
     Complete-WidgetTest
 
     Start-WidgetTest "enforces a single supervisor mutex"
@@ -433,14 +447,18 @@ try {
     Start-WidgetTest "persists lifecycle auto-follow settings"
     $lifecyclePath = Join-Path $script:TempDirectory "lifecycle.json"
     $lifecycleSettings = [pscustomobject][ordered]@{
-        Version = 1
+        Version = 2
         AutoFollow = $false
         ProcessName = "CC-Switch-Test.EXE"
+        ManualHidden = $true
+        FullShutdown = $false
     }
     Write-LifecycleSettings -Path $lifecyclePath -Settings $lifecycleSettings
     $loadedLifecycle = Read-LifecycleSettings -Path $lifecyclePath
     Assert-WidgetEqual $loadedLifecycle.AutoFollow $false "auto-follow persists"
     Assert-WidgetEqual $loadedLifecycle.ProcessName "cc-switch-test" "process name persists"
+    Assert-WidgetEqual $loadedLifecycle.ManualHidden $true "manual hidden persists"
+    Assert-WidgetEqual $loadedLifecycle.FullShutdown $false "full shutdown persists"
     Complete-WidgetTest
 
     Start-WidgetTest "recovers from corrupt settings"

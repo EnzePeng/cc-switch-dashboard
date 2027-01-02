@@ -4,9 +4,11 @@ $script:DefaultLifecycleProcessName = "cc-switch"
 
 function Get-DefaultLifecycleSettings {
     return [pscustomobject][ordered]@{
-        Version = 1
+        Version = 2
         AutoFollow = $true
         ProcessName = $script:DefaultLifecycleProcessName
+        ManualHidden = $false
+        FullShutdown = $false
     }
 }
 
@@ -40,6 +42,12 @@ function Normalize-LifecycleSettings {
     if ($Settings.PSObject.Properties["ProcessName"]) {
         $normalized.ProcessName = Normalize-LifecycleProcessName `
             -ProcessName ([string]$Settings.ProcessName)
+    }
+    if ($Settings.PSObject.Properties["ManualHidden"]) {
+        $normalized.ManualHidden = [bool]$Settings.ManualHidden
+    }
+    if ($Settings.PSObject.Properties["FullShutdown"]) {
+        $normalized.FullShutdown = [bool]$Settings.FullShutdown
     }
     return $normalized
 }
@@ -93,13 +101,21 @@ function Get-LifecycleAction {
         [bool]$SupervisorRunning,
         [bool]$TargetRunning,
         [int]$WidgetProcessCount,
-        [bool]$WidgetTaskRunning
+        [bool]$WidgetTaskRunning,
+        [bool]$ManualHidden = $false,
+        [bool]$FullShutdown = $false
     )
 
-    if (-not $SupervisorRunning -or -not $AutoFollow) {
+    if ($FullShutdown -or -not $SupervisorRunning -or -not $AutoFollow) {
         return "idle"
     }
     if ($TargetRunning) {
+        if ($ManualHidden) {
+            if ($WidgetProcessCount -gt 1) {
+                return "collapse-widgets"
+            }
+            return "none"
+        }
         if ($WidgetProcessCount -eq 0) {
             if ($WidgetTaskRunning) {
                 return "none"

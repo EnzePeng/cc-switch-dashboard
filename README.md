@@ -241,7 +241,9 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass `
   指针进入抓取区后完整显示。
 - 托盘勾选“固定显示”后，组件保持完整显示并继续置顶；取消勾选恢复自动隐藏。
 - 双击组件打开完整看板。
-- 托盘菜单还可“立即刷新”“重置位置”和“退出”。
+- WPF 右键菜单和托盘菜单都提供“隐藏悬浮框（看板继续运行）”“显示悬浮框”“完全关闭看板后台”
+  “自动跟随 CC Switch”“立即刷新”“打开完整看板”和“重置位置”。原来的模糊“退出悬浮框”
+  已移除。
 - 位置、屏幕身份、停靠边和固定状态写入
   `%LOCALAPPDATA%\CCSwitchUsageWidget\settings.json`。显示器配置变化后，启动和恢复逻辑
   会重新选择保存的屏幕；若该屏幕已不存在，则回退到主屏并限制在工作区内。
@@ -269,6 +271,41 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass `
 
 关闭自动跟随会停止当前组件但保留隐藏监督器，使状态仍可检查；使用 `stop` 可同时停止二者。
 旧的 `enable-autostart` / `disable-autostart` 作为兼容别名保留。
+
+### 手动隐藏与完全关闭
+
+只隐藏悬浮框：
+
+```powershell
+.\widget-task.bat hide-widget
+```
+
+该动作保留看板 Web 服务、隐藏监督器和托盘/组件进程，只隐藏 WPF 表面。生命周期状态中的
+`ManualHidden=true` 会阻止自动跟随重新显示组件，即使 CC Switch 仍在运行；状态跨监督器轮询
+和组件进程重启持久化。
+
+重新显示：
+
+```powershell
+.\widget-task.bat show-widget
+```
+
+完全关闭看板后台：
+
+```powershell
+.\widget-task.bat full-shutdown
+```
+
+该动作先把自动跟随和完全关闭状态持久化，再分别停止 `CCSwitchUsageDashboard`、
+`CCSwitchUsageWidgetSupervisor` 和 `CCSwitchUsageWidget` 计划任务并清理对应进程。执行后，
+关闭或重新打开 CC Switch 都不会自动启动组件或看板。
+
+需要恢复整套系统时执行：
+
+```powershell
+.\dashboard-task.bat start
+.\widget-task.bat enable-autofollow
+```
 
 ### 状态、停止与卸载
 
@@ -316,8 +353,9 @@ helper 窗口均为 `0`，可见 WPF 组件窗口为 `1`。
 .\widget-task.bat uninstall --remove-data
 ```
 
-这些动作只操作 `CCSwitchUsageWidget` 和 `CCSwitchUsageWidgetSupervisor`，不会停止或删除
-`CCSwitchUsageDashboard`，也不会关闭或重启 CC Switch 本身。
+`stop` 和 `uninstall` 只操作 `CCSwitchUsageWidget` 和
+`CCSwitchUsageWidgetSupervisor`，不会停止或删除 `CCSwitchUsageDashboard`，也不会关闭或
+重启 CC Switch 本身。只有显式执行 `full-shutdown` 才会同时停止看板后台任务。
 
 ## 前台调试
 
@@ -535,7 +573,16 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass `
 
 结果写入 `verification/widget-lifecycle-result.json`。
 
-该验证同时检查隐藏启动器与子监督器的主窗口句柄均为 `0`，并在目标进程启动/退出前后
+真实隐藏/显示/完全关闭/恢复流程由本地 Scheduled Task 状态转换验证：
+
+```powershell
+powershell.exe -NoProfile -ExecutionPolicy Bypass `
+  -File .\tests\verify_widget_visibility.ps1
+```
+
+结果写入 `verification/widget-visibility-result.json`。该脚本不关闭 CC Switch。
+
+上面的注入生命周期验证同时检查隐藏启动器与子监督器的主窗口句柄均为 `0`，并在目标进程启动/退出前后
 比较系统可见控制台窗口数量，确保注入流程不会新增终端窗口或任务栏条目。
 
 金额/Token 排序使用 Playwright 浏览器测试（Node.js 18 或更高版本）。开发依赖仅用于测试，
@@ -570,6 +617,7 @@ CC Switch 来源、显式覆盖请求和“恢复 CC Switch”流程。
 - 右边缘自动隐藏抓取区特写：`verification/widget-auto-hidden-right.png`
 - 四边 Win32 拖动与自动隐藏结果：`verification/widget-docking-result.json`
 - 监督器状态机与单实例结果：`verification/widget-lifecycle-result.json`
+- 隐藏/显示/完全关闭/恢复结果：`verification/widget-visibility-result.json`
 
 ## 项目结构
 
@@ -596,6 +644,7 @@ widget/manage-widget.ps1  独立 Scheduled Task 与本地发布管理
 tests/widget_common_test.ps1 浮动组件单元测试
 tests/verify_widget_docking.ps1 四边 Win32 拖动与截图验证
 tests/verify_widget_lifecycle.ps1 监督器与单实例验证
+tests/verify_widget_visibility.ps1 隐藏、完整关闭与恢复验证
 tests/test_widget.py      Python 测试发现包装器
 verification/             手机与桌面浏览器截图
 ```

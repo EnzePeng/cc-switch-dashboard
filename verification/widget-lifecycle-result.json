@@ -1,6 +1,6 @@
 ﻿{
     "passed":  true,
-    "timestamp":  "2026-12-31T11:04:27.7428919Z",
+    "timestamp":  "2027-01-02T11:40:40.4283017Z",
     "injectedProcessName":  "ccswprobe",
     "launcherSubsystem":  2,
     "scheduledTasks":  [
@@ -21,10 +21,10 @@
                            }
                        ],
     "realCcSwitchTouched":  false,
-    "isolatedStateRoot":  "C:\\Users\\xiaoxin\\AppData\\Local\\Temp\\ccs-widget-lifecycle-868f0c6ce877446baca49444dcf7f56b",
-    "mutexName":  "Local\\CCSwitchUsageWidgetSupervisorTest-f3b303cb6ee14894b25b649de44b1a81",
-    "firstSupervisorPid":  18220,
-    "childSupervisorPid":  31908,
+    "isolatedStateRoot":  "C:\\Users\\xiaoxin\\AppData\\Local\\Temp\\ccs-widget-lifecycle-f2c24b904a5f4a65afbe2b43e5a2227a",
+    "mutexName":  "Local\\CCSwitchUsageWidgetSupervisorTest-d04390be5e924a74817c5d3b8e317cde",
+    "firstSupervisorPid":  18132,
+    "childSupervisorPid":  24960,
     "baselineConsoleWindowCount":  0,
     "activeConsoleWindowCount":  0,
     "maxConsoleWindowCount":  0,

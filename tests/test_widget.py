@@ -128,6 +128,14 @@ class WidgetCommonTests(unittest.TestCase):
         self.assertIn("visibleConsoleWindowCount", manager)
         self.assertIn("helperVisibleWindowCount", manager)
         self.assertIn("visibleWidgetWindowCount", manager)
+        self.assertIn("hide-widget", manager)
+        self.assertIn("show-widget", manager)
+        self.assertIn("full-shutdown", manager)
+        self.assertIn("隐藏悬浮框（看板继续运行）", widget)
+        self.assertIn("显示悬浮框", widget)
+        self.assertIn("完全关闭看板后台", widget)
+        self.assertIn("自动跟随 CC Switch", widget)
+        self.assertNotIn('"退出悬浮框"', widget)
         self.assertNotIn('-FilePath "powershell.exe"', widget)
 
     def test_lifecycle_command_contract(self) -> None:
@@ -160,7 +168,14 @@ class WidgetCommonTests(unittest.TestCase):
         self.assertEqual(payload["launcherSubsystem"], 2)
         self.assertEqual(
             payload["lifecycleCommands"],
-            ["enable-autofollow", "disable-autofollow", "lifecycle-status"],
+            [
+                "enable-autofollow",
+                "disable-autofollow",
+                "lifecycle-status",
+                "hide-widget",
+                "show-widget",
+                "full-shutdown",
+            ],
         )
 
 

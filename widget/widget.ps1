@@ -8,6 +8,7 @@ $ErrorActionPreference = "Stop"
 
 $script:WidgetRoot = $PSScriptRoot
 . (Join-Path $script:WidgetRoot "widget-common.ps1")
+. (Join-Path $script:WidgetRoot "lifecycle-common.ps1")
 
 $script:AppName = "CCSwitchUsageWidget"
 $script:ApiBaseUrl = "http://127.0.0.1:8787"
@@ -16,6 +17,7 @@ $script:StateRoot = Join-Path $env:LOCALAPPDATA $script:AppName
 $script:LogRoot = Join-Path $script:StateRoot "logs"
 $script:SettingsPath = Join-Path $script:StateRoot "settings.json"
 $script:RuntimePath = Join-Path $script:StateRoot "runtime.json"
+$script:LifecycleSettingsPath = Join-Path $script:StateRoot "lifecycle.json"
 $script:WidgetLogPath = Join-Path $script:LogRoot "widget.log"
 $script:ManifestPath = Join-Path $script:WidgetRoot "manifest.json"
 $script:HiddenLauncherPath = Join-Path $script:WidgetRoot "hidden-launcher.exe"
@@ -44,6 +46,7 @@ $script:PressRect = $null
 $script:LastClickAt = $null
 $script:LastClickPoint = $null
 $script:IsHidden = $false
+$script:ManuallyHidden = $false
 $script:HideDeadline = $null
 $script:Refreshing = $false
 $script:LastLauncherAttemptAt = $null
@@ -51,6 +54,12 @@ $script:Exiting = $false
 $script:DisplaySettingsHandler = $null
 $script:PinMenuItem = $null
 $script:WidgetPinMenuItem = $null
+$script:TrayHideMenuItem = $null
+$script:TrayShowMenuItem = $null
+$script:TrayAutoFollowMenuItem = $null
+$script:WidgetHideMenuItem = $null
+$script:WidgetShowMenuItem = $null
+$script:WidgetAutoFollowMenuItem = $null
 $script:WidgetMenu = $null
 $script:Mutex = $null
 $script:WidgetMenus = @()
@@ -61,6 +70,10 @@ $script:ModeItemRefs = @()
 $script:PresetItemRefs = @()
 $script:ModelFilterItemRefs = @()
 $script:RecentMinutePresets = @(1, 5, 10, 15, 30, 60)
+$script:LifecycleSettings = $null
+$script:LifecycleWatcher = $null
+$script:LifecycleWatcherHandler = $null
+$script:LifecycleLastWriteTimeUtc = $null
 
 function Initialize-WidgetDirectories {
     foreach ($path in @($script:StateRoot, $script:LogRoot)) {
@@ -130,6 +143,12 @@ function Write-WidgetRuntime {
             dpi = if ($null -ne $script:Window) { Get-WidgetWindowDpi } else { $null }
             glassMode = [string]$script:GlassMode
             hidden = [bool]$script:IsHidden
+            manualHidden = [bool]$script:ManuallyHidden
+            fullShutdown = if ($script:LifecycleSettings) {
+                [bool]$script:LifecycleSettings.FullShutdown
+            } else {
+                $false
+            }
             row1 = [string]$script:LastRow1
             row2 = [string]$script:LastRow2
             connectionState = [string]$script:LastConnectionState
@@ -456,6 +475,205 @@ function Update-WidgetCue {
     if ($null -ne $script:WidgetPinMenuItem) {
         $script:WidgetPinMenuItem.IsChecked = [bool]$script:Settings.Pinned
     }
+    Update-WidgetLifecycleMenuState
+}
+
+function Get-WidgetLifecycleSettingsState {
+    $script:LifecycleSettings = Read-LifecycleSettings `
+        -Path $script:LifecycleSettingsPath
+    if (Test-Path -LiteralPath $script:LifecycleSettingsPath) {
+        $script:LifecycleLastWriteTimeUtc = (
+            Get-Item -LiteralPath $script:LifecycleSettingsPath
+        ).LastWriteTimeUtc
+    }
+    return $script:LifecycleSettings
+}
+
+function Save-WidgetLifecycleSettingsState {
+    param($Settings)
+
+    $script:LifecycleSettings = Normalize-LifecycleSettings -Settings $Settings
+    Write-LifecycleSettings `
+        -Path $script:LifecycleSettingsPath `
+        -Settings $script:LifecycleSettings
+}
+
+function Update-WidgetLifecycleMenuState {
+    if ($null -eq $script:LifecycleSettings) {
+        return
+    }
+    if ($null -ne $script:TrayHideMenuItem) {
+        $script:TrayHideMenuItem.Enabled = -not $script:ManuallyHidden
+    }
+    if ($null -ne $script:TrayShowMenuItem) {
+        $script:TrayShowMenuItem.Enabled = [bool]$script:ManuallyHidden
+    }
+    if ($null -ne $script:TrayAutoFollowMenuItem) {
+        $script:TrayAutoFollowMenuItem.Checked = [bool]$script:LifecycleSettings.AutoFollow
+        $script:TrayAutoFollowMenuItem.Enabled = -not $script:LifecycleSettings.FullShutdown
+    }
+    if ($null -ne $script:WidgetHideMenuItem) {
+        $script:WidgetHideMenuItem.IsEnabled = -not $script:ManuallyHidden
+    }
+    if ($null -ne $script:WidgetShowMenuItem) {
+        $script:WidgetShowMenuItem.IsEnabled = [bool]$script:ManuallyHidden
+    }
+    if ($null -ne $script:WidgetAutoFollowMenuItem) {
+        $script:WidgetAutoFollowMenuItem.IsChecked = [bool]$script:LifecycleSettings.AutoFollow
+        $script:WidgetAutoFollowMenuItem.IsEnabled = -not $script:LifecycleSettings.FullShutdown
+    }
+}
+
+function Hide-WidgetSurface {
+    if ($null -eq $script:Window) {
+        return
+    }
+    $script:ManuallyHidden = $true
+    $script:HideDeadline = $null
+    if ($script:Window.IsVisible) {
+        $script:Window.Hide()
+    }
+    Update-WidgetLifecycleMenuState
+    Write-WidgetRuntime -State "manual-hidden"
+    Write-WidgetLog -Level "info" -Message "widget_manual_hidden"
+}
+
+function Show-WidgetSurface {
+    if ($null -eq $script:Window) {
+        return
+    }
+    $script:ManuallyHidden = $false
+    if (-not $script:Window.IsVisible) {
+        $script:Window.Show()
+    }
+    $script:Window.UpdateLayout()
+    $script:Window.Opacity = 1.0
+    Apply-WidgetPlacement -Hidden $false
+    if (-not $script:Settings.Pinned -and $script:Settings.Edge -ne "none") {
+        $script:HideDeadline = (Get-WidgetTickMilliseconds) + 650
+    }
+    Update-WidgetLifecycleMenuState
+    Write-WidgetLog -Level "info" -Message "widget_manual_shown"
+}
+
+function Set-WidgetManualHiddenState {
+    param([bool]$Hidden)
+
+    $settings = Get-WidgetLifecycleSettingsState
+    $settings.ManualHidden = $Hidden
+    if (-not $Hidden) {
+        $settings.FullShutdown = $false
+    }
+    Save-WidgetLifecycleSettingsState -Settings $settings
+    if ($Hidden) {
+        Hide-WidgetSurface
+    } else {
+        Show-WidgetSurface
+    }
+}
+
+function Toggle-WidgetAutoFollow {
+    $settings = Get-WidgetLifecycleSettingsState
+    $settings.AutoFollow = -not $settings.AutoFollow
+    if ($settings.AutoFollow) {
+        $settings.FullShutdown = $false
+    }
+    Save-WidgetLifecycleSettingsState -Settings $settings
+    Update-WidgetLifecycleMenuState
+    Write-WidgetLog `
+        -Level "info" `
+        -Message "auto_follow_toggled enabled=$($settings.AutoFollow)"
+}
+
+function Sync-WidgetLifecycleStateFromDisk {
+    if ($script:Exiting) {
+        return
+    }
+    $settings = Get-WidgetLifecycleSettingsState
+    if ($settings.FullShutdown) {
+        Exit-Widget
+        return
+    }
+    if ($settings.ManualHidden -ne $script:ManuallyHidden) {
+        if ($settings.ManualHidden) {
+            Hide-WidgetSurface
+        } else {
+            Show-WidgetSurface
+        }
+    } else {
+        Update-WidgetLifecycleMenuState
+    }
+}
+
+function Sync-WidgetLifecycleStateIfChanged {
+    if (-not (Test-Path -LiteralPath $script:LifecycleSettingsPath)) {
+        return
+    }
+    $lastWriteTimeUtc = (
+        Get-Item -LiteralPath $script:LifecycleSettingsPath
+    ).LastWriteTimeUtc
+    if (
+        $null -ne $script:LifecycleLastWriteTimeUtc -and
+        $lastWriteTimeUtc -eq $script:LifecycleLastWriteTimeUtc
+    ) {
+        return
+    }
+    Sync-WidgetLifecycleStateFromDisk
+}
+
+function Start-WidgetLifecycleWatcher {
+    if (-not (Test-Path -LiteralPath $script:StateRoot)) {
+        New-Item -ItemType Directory -Path $script:StateRoot -Force | Out-Null
+    }
+    $script:LifecycleWatcher = New-Object System.IO.FileSystemWatcher
+    $script:LifecycleWatcher.Path = $script:StateRoot
+    $script:LifecycleWatcher.Filter = "lifecycle.json"
+    $script:LifecycleWatcher.NotifyFilter = (
+        [System.IO.NotifyFilters]::FileName -bor
+        [System.IO.NotifyFilters]::LastWrite -bor
+        [System.IO.NotifyFilters]::Size
+    )
+    $script:LifecycleWatcherHandler = [System.IO.FileSystemEventHandler]{
+        param($sender, $eventArgs)
+        if ($null -eq $script:Window -or $script:Exiting) {
+            return
+        }
+        $script:Window.Dispatcher.BeginInvoke(
+            [Action]{ Sync-WidgetLifecycleStateFromDisk }
+        ) | Out-Null
+    }
+    $script:LifecycleWatcher.Add_Changed($script:LifecycleWatcherHandler)
+    $script:LifecycleWatcher.Add_Created($script:LifecycleWatcherHandler)
+    $script:LifecycleWatcher.EnableRaisingEvents = $true
+}
+
+function Invoke-WidgetFullBackgroundShutdown {
+    $settings = Get-WidgetLifecycleSettingsState
+    $settings.AutoFollow = $false
+    $settings.ManualHidden = $false
+    $settings.FullShutdown = $true
+    Save-WidgetLifecycleSettingsState -Settings $settings
+
+    $managerPath = Get-WidgetManifestValue `
+        -Name "widgetManagerPath" `
+        -DefaultValue (Join-Path $script:WidgetRoot "manage-widget.ps1")
+    if (-not (Test-Path -LiteralPath $managerPath)) {
+        throw "Widget manager was not found at $managerPath"
+    }
+    if (-not (Test-Path -LiteralPath $script:HiddenLauncherPath)) {
+        throw "Hidden launcher was not found at $script:HiddenLauncherPath"
+    }
+    $escapedManagerPath = $managerPath.Replace('"', '\"')
+    $startInfo = New-Object System.Diagnostics.ProcessStartInfo
+    $startInfo.FileName = $script:HiddenLauncherPath
+    $startInfo.Arguments = "full-shutdown `"$escapedManagerPath`""
+    $startInfo.WorkingDirectory = $script:WidgetRoot
+    $startInfo.UseShellExecute = $false
+    $startInfo.CreateNoWindow = $true
+    $startInfo.WindowStyle = [System.Diagnostics.ProcessWindowStyle]::Hidden
+    [System.Diagnostics.Process]::Start($startInfo) | Out-Null
+    Write-WidgetLog -Level "info" -Message "full_background_shutdown_requested"
+    Exit-Widget
 }
 
 $script:MascotDefinitions = [ordered]@{
@@ -1069,6 +1287,10 @@ function Invoke-WidgetInteractionTick {
     if ($null -eq $script:Window -or $script:Exiting) {
         return
     }
+    Sync-WidgetLifecycleStateIfChanged
+    if ($script:ManuallyHidden) {
+        return
+    }
     # Keep the widget visible while one of its menus is open.
     if ($script:MenuOpen) {
         $script:HideDeadline = $null
@@ -1178,6 +1400,16 @@ function Initialize-WidgetTray {
     $script:PinMenuItem.CheckOnClick = $false
     $script:PinMenuItem.Add_Click({ Toggle-WidgetPinned })
 
+    $script:TrayAutoFollowMenuItem = New-Object System.Windows.Forms.ToolStripMenuItem "自动跟随 CC Switch"
+    $script:TrayAutoFollowMenuItem.CheckOnClick = $false
+    $script:TrayAutoFollowMenuItem.Add_Click({ Toggle-WidgetAutoFollow })
+
+    $script:TrayHideMenuItem = New-Object System.Windows.Forms.ToolStripMenuItem "隐藏悬浮框（看板继续运行）"
+    $script:TrayHideMenuItem.Add_Click({ Set-WidgetManualHiddenState -Hidden $true })
+
+    $script:TrayShowMenuItem = New-Object System.Windows.Forms.ToolStripMenuItem "显示悬浮框"
+    $script:TrayShowMenuItem.Add_Click({ Set-WidgetManualHiddenState -Hidden $false })
+
     $refreshItem = New-Object System.Windows.Forms.ToolStripMenuItem "立即刷新"
     $refreshItem.Add_Click({ Refresh-WidgetUsage })
 
@@ -1187,8 +1419,8 @@ function Initialize-WidgetTray {
     $resetItem = New-Object System.Windows.Forms.ToolStripMenuItem "重置位置"
     $resetItem.Add_Click({ Reset-WidgetPosition })
 
-    $exitItem = New-Object System.Windows.Forms.ToolStripMenuItem "退出"
-    $exitItem.Add_Click({ Exit-Widget })
+    $shutdownItem = New-Object System.Windows.Forms.ToolStripMenuItem "完全关闭看板后台"
+    $shutdownItem.Add_Click({ Invoke-WidgetFullBackgroundShutdown })
 
     $todayItem = New-Object System.Windows.Forms.ToolStripMenuItem "统计今日"
     $todayItem.CheckOnClick = $false
@@ -1237,6 +1469,9 @@ function Initialize-WidgetTray {
     }
 
     $menu.Items.Add($script:PinMenuItem) | Out-Null
+    $menu.Items.Add($script:TrayAutoFollowMenuItem) | Out-Null
+    $menu.Items.Add($script:TrayHideMenuItem) | Out-Null
+    $menu.Items.Add($script:TrayShowMenuItem) | Out-Null
     $menu.Items.Add((New-Object System.Windows.Forms.ToolStripSeparator)) | Out-Null
     $menu.Items.Add($todayItem) | Out-Null
     $menu.Items.Add($recentItem) | Out-Null
@@ -1247,7 +1482,7 @@ function Initialize-WidgetTray {
     $menu.Items.Add($openItem) | Out-Null
     $menu.Items.Add((New-Object System.Windows.Forms.ToolStripSeparator)) | Out-Null
     $menu.Items.Add($resetItem) | Out-Null
-    $menu.Items.Add($exitItem) | Out-Null
+    $menu.Items.Add($shutdownItem) | Out-Null
     $script:NotifyIcon.ContextMenuStrip = $menu
     $script:NotifyIcon.Add_DoubleClick({ Open-Dashboard })
     Update-WidgetModeUi
@@ -1294,10 +1529,13 @@ function Initialize-WidgetContextMenu {
     }
 
     $script:WidgetPinMenuItem = New-WidgetContextItem -Header "固定显示" -Checkable -OnClick { Toggle-WidgetPinned }
+    $script:WidgetAutoFollowMenuItem = New-WidgetContextItem -Header "自动跟随 CC Switch" -Checkable -OnClick { Toggle-WidgetAutoFollow }
+    $script:WidgetHideMenuItem = New-WidgetContextItem -Header "隐藏悬浮框（看板继续运行）" -OnClick { Set-WidgetManualHiddenState -Hidden $true }
+    $script:WidgetShowMenuItem = New-WidgetContextItem -Header "显示悬浮框" -OnClick { Set-WidgetManualHiddenState -Hidden $false }
     $refreshItem = New-WidgetContextItem -Header "立即刷新" -OnClick { Refresh-WidgetUsage }
     $openItem = New-WidgetContextItem -Header "打开完整看板" -OnClick { Open-Dashboard }
     $resetItem = New-WidgetContextItem -Header "重置位置" -Checkable:$false -SeparatorBefore -OnClick { Reset-WidgetPosition }
-    $exitItem = New-WidgetContextItem -Header "退出悬浮框" -OnClick { Exit-Widget }
+    $shutdownItem = New-WidgetContextItem -Header "完全关闭看板后台" -OnClick { Invoke-WidgetFullBackgroundShutdown }
 
     $todayItem = New-WidgetContextItem -Header "统计今日" -Checkable -OnClick { Set-WidgetMode -Mode "today" }
     $recentItem = New-WidgetContextItem -Header "统计最近 5 分钟" -Checkable -OnClick { Toggle-WidgetRecentMode }
@@ -1332,6 +1570,9 @@ function Initialize-WidgetContextMenu {
     }
 
     $menu.Items.Add($script:WidgetPinMenuItem) | Out-Null
+    $menu.Items.Add($script:WidgetAutoFollowMenuItem) | Out-Null
+    $menu.Items.Add($script:WidgetHideMenuItem) | Out-Null
+    $menu.Items.Add($script:WidgetShowMenuItem) | Out-Null
     $menu.Items.Add((New-Object System.Windows.Controls.Separator)) | Out-Null
     $menu.Items.Add($todayItem) | Out-Null
     $menu.Items.Add($recentItem) | Out-Null
@@ -1342,8 +1583,11 @@ function Initialize-WidgetContextMenu {
     $menu.Items.Add($openItem) | Out-Null
     $menu.Items.Add((New-Object System.Windows.Controls.Separator)) | Out-Null
     $menu.Items.Add($resetItem) | Out-Null
-    $menu.Items.Add($exitItem) | Out-Null
-    $menu.Add_Opened({ $script:MenuOpen = $true })
+    $menu.Items.Add($shutdownItem) | Out-Null
+    $menu.Add_Opened({
+        $script:MenuOpen = $true
+        Update-WidgetLifecycleMenuState
+    })
     $menu.Add_Closed({
         $script:MenuOpen = $false
         if (-not $script:Settings.Pinned -and $script:Settings.Edge -ne "none") {
@@ -1843,6 +2087,14 @@ function Exit-Widget {
         if ($script:DisplaySettingsHandler) {
             [Microsoft.Win32.SystemEvents]::remove_DisplaySettingsChanged($script:DisplaySettingsHandler)
         }
+        if ($script:LifecycleWatcher) {
+            $script:LifecycleWatcher.EnableRaisingEvents = $false
+            if ($script:LifecycleWatcherHandler) {
+                $script:LifecycleWatcher.Remove_Changed($script:LifecycleWatcherHandler)
+                $script:LifecycleWatcher.Remove_Created($script:LifecycleWatcherHandler)
+            }
+            $script:LifecycleWatcher.Dispose()
+        }
         if ($script:NotifyIcon) {
             $script:NotifyIcon.Visible = $false
             $script:NotifyIcon.Dispose()
@@ -1980,6 +2232,13 @@ namespace CcsWidgetNative {
     }
 
     $script:Settings = Read-WidgetSettings -Path $script:SettingsPath
+    $script:LifecycleSettings = Read-LifecycleSettings -Path $script:LifecycleSettingsPath
+    if ($script:LifecycleSettings.FullShutdown) {
+        Write-WidgetLog -Level "info" -Message "widget_start_skipped_full_shutdown"
+        $script:Mutex.Dispose()
+        exit 0
+    }
+    $script:ManuallyHidden = [bool]$script:LifecycleSettings.ManualHidden
     $script:HttpClient = New-Object System.Net.Http.HttpClient
     $script:HttpClient.Timeout = [TimeSpan]::FromSeconds(3)
     $script:HttpClient.DefaultRequestHeaders.CacheControl = [System.Net.Http.Headers.CacheControlHeaderValue]::new()
@@ -1999,10 +2258,19 @@ namespace CcsWidgetNative {
         -Message "window_layout requested=$($script:Window.Width)x$($script:Window.Height) actual=$($script:Window.ActualWidth)x$($script:Window.ActualHeight)"
     $initialHidden = (-not $script:Settings.Pinned -and $script:Settings.Edge -ne "none")
     Apply-WidgetPlacement -Hidden $initialHidden
-    $script:Window.Opacity = 1.0
+    if ($script:ManuallyHidden) {
+        $script:Window.Opacity = 0.0
+        $script:Window.Dispatcher.BeginInvoke(
+            [Action]{ Hide-WidgetSurface }
+        ) | Out-Null
+        Write-WidgetRuntime -State "manual-hidden"
+    } else {
+        $script:Window.Opacity = 1.0
+    }
 
     Initialize-WidgetTray
     Initialize-WidgetTimers
+    Start-WidgetLifecycleWatcher
     Register-DisplayChangeHandler
     $initialRows = Get-WidgetDisplayRows -State "loading"
     Set-WidgetTextRows -Row1 $initialRows.Row1 -Row2 $initialRows.Row2 -State "loading"
@@ -2023,6 +2291,14 @@ namespace CcsWidgetNative {
     if (-not $script:Exiting) {
         $script:Exiting = $true
         try {
+            if ($script:LifecycleWatcher) {
+                $script:LifecycleWatcher.EnableRaisingEvents = $false
+                if ($script:LifecycleWatcherHandler) {
+                    $script:LifecycleWatcher.Remove_Changed($script:LifecycleWatcherHandler)
+                    $script:LifecycleWatcher.Remove_Created($script:LifecycleWatcherHandler)
+                }
+                $script:LifecycleWatcher.Dispose()
+            }
             if ($script:NotifyIcon) {
                 $script:NotifyIcon.Visible = $false
                 $script:NotifyIcon.Dispose()

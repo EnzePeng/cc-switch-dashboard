@@ -70,6 +70,16 @@ internal static class HiddenLauncher
                     powerShellArguments.Add("-BindHost");
                     powerShellArguments.Add(args[3]);
                     break;
+                case "full-shutdown":
+                    if (args.Length < 2)
+                    {
+                        return 9;
+                    }
+                    scriptPath = args[1];
+                    logRoot = WidgetLogRoot();
+                    powerShellArguments.Add("-Action");
+                    powerShellArguments.Add("full-shutdown");
+                    break;
                 case "supervisor-test":
                     if (args.Length < 6)
                     {

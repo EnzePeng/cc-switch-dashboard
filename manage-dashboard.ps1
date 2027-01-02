@@ -687,7 +687,7 @@ function Invoke-DashboardRunner {
 
 function Invoke-Validation {
     $pythonPath = Resolve-PythonExecutable
-    $launcherPath = Compile-DashboardHiddenLauncher
+    $launcherPath = $HiddenLauncherPath
     $result = [ordered]@{
         valid = $true
         taskName = $TaskName
@@ -697,6 +697,8 @@ function Invoke-Validation {
         port = $Port
         bindHost = $BindHost
         hiddenLauncher = $launcherPath
+        hiddenLauncherSource = $LauncherSourcePath
+        hiddenLauncherSourceExists = (Test-Path -LiteralPath $LauncherSourcePath)
         hiddenLauncherExists = (Test-Path -LiteralPath $launcherPath)
         noWindowTaskAction = $true
         automaticTrigger = $false

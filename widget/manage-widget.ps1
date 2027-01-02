@@ -12,7 +12,10 @@ param(
         "disable-autostart",
         "enable-autofollow",
         "disable-autofollow",
-        "lifecycle-status"
+        "lifecycle-status",
+        "hide-widget",
+        "show-widget",
+        "full-shutdown"
     )]
     [string]$Action = "status",
 
@@ -162,6 +165,7 @@ function Publish-WidgetPackage {
         sourceRoot = $RepositoryRoot
         packageRoot = $PackageRoot
         dashboardManagerPath = $DashboardManagerPath
+        widgetManagerPath = $PSCommandPath
         entryPoint = $WidgetPackagePath
         supervisorEntryPoint = $SupervisorPackagePath
         lifecycleCommon = $LifecycleCommonPackagePath
@@ -180,6 +184,7 @@ function Publish-WidgetPackage {
         launcher = $LauncherPackagePath
         manifest = $ManifestPath
         dashboardManagerPath = $DashboardManagerPath
+        widgetManagerPath = $PSCommandPath
         publishedAt = $manifest.publishedAt
     }
 }
@@ -557,7 +562,16 @@ function Get-LifecycleChainInspection {
         helperVisibleWindowCount = $helperVisibleWindowCount
         visibleConsoleWindowCount = $visibleConsoleWindows.Count
         visibleConsoleWindows = $visibleConsoleWindows
-        visibleWidgetWindowCount = if ($widgetWindow -and $widgetWindow.visible) { 1 } else { 0 }
+        visibleWidgetWindowCount = if (
+            $widgetRuntime -and
+            -not $widgetRuntime.manualHidden -and
+            $widgetWindow -and
+            $widgetWindow.visible
+        ) {
+            1
+        } else {
+            0
+        }
         launcher = $LauncherPackagePath
         launchMode = "winexe-create-no-window"
         launcherSubsystem = $launcherSubsystem
@@ -610,9 +624,15 @@ function Get-SupervisorStatus {
         -SupervisorRunning ($status -eq "running-task-managed") `
         -TargetRunning ($targetProcesses.Count -gt 0) `
         -WidgetProcessCount $widgetProcesses.Count `
-        -WidgetTaskRunning ([bool]($widgetTask -and $widgetTask.State -eq "Running"))
-    $followState = if (-not $settings.AutoFollow) {
+        -WidgetTaskRunning ([bool]($widgetTask -and $widgetTask.State -eq "Running")) `
+        -ManualHidden ([bool]$settings.ManualHidden) `
+        -FullShutdown ([bool]$settings.FullShutdown)
+    $followState = if ($settings.FullShutdown) {
+        "shutdown"
+    } elseif (-not $settings.AutoFollow) {
         "disabled"
+    } elseif ($settings.ManualHidden) {
+        "manual-hidden"
     } elseif ($status -ne "running-task-managed") {
         "supervisor-unavailable"
     } elseif ($targetProcesses.Count -gt 0 -and $widgetProcesses.Count -eq 1) {
@@ -823,6 +843,8 @@ function Write-WidgetStatus {
                     managedByTaskScheduler = [bool]$Status.lifecycle.managedByTaskScheduler
                     taskSchedulerAncestor = [bool]$Status.lifecycle.taskSchedulerAncestor
                     autoFollow = [bool]$Status.lifecycle.settings.AutoFollow
+                    manualHidden = [bool]$Status.lifecycle.settings.ManualHidden
+                    fullShutdown = [bool]$Status.lifecycle.settings.FullShutdown
                     processName = [string]$Status.lifecycle.targetProcessName
                     targetProcesses = @($Status.lifecycle.targetProcesses)
                     widgetProcessCount = [int]$Status.lifecycle.widgetProcessCount
@@ -894,6 +916,8 @@ function Write-WidgetStatus {
     if ($Status.lifecycle) {
         Write-Host "Lifecycle supervisor: $($Status.lifecycle.status)"
         Write-Host "Auto-follow: $($Status.lifecycle.settings.AutoFollow)"
+        Write-Host "Manual hidden: $($Status.lifecycle.settings.ManualHidden)"
+        Write-Host "Full shutdown state: $($Status.lifecycle.settings.FullShutdown)"
         Write-Host "Follow state: $($Status.lifecycle.followState)"
         Write-Host "Target process: $($Status.lifecycle.targetProcessName)"
         Write-Host "Target processes: $($Status.lifecycle.targetProcesses.Count)"
@@ -1164,6 +1188,11 @@ function Uninstall-WidgetTask {
 
 function Install-WidgetLifecycle {
     $settings = Read-LifecycleSettings -Path $LifecycleSettingsPath
+    if ($settings.FullShutdown) {
+        $settings.AutoFollow = $true
+        $settings.ManualHidden = $false
+        $settings.FullShutdown = $false
+    }
     if (-not [string]::IsNullOrWhiteSpace($LifecycleProcessName)) {
         $settings.ProcessName = Normalize-LifecycleProcessName `
             -ProcessName $LifecycleProcessName
@@ -1190,6 +1219,9 @@ function Set-WidgetAutoFollow {
             -ProcessName $LifecycleProcessName
     }
     $settings.AutoFollow = $Enabled
+    if ($Enabled) {
+        $settings.FullShutdown = $false
+    }
     Save-LifecycleSettingsState -Settings $settings
 
     $widgetTask = Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
@@ -1217,6 +1249,101 @@ function Set-WidgetAutoFollow {
     $status = Get-WidgetStatus
     Write-ManagerLog "auto_follow_$state process=$($settings.ProcessName)"
     Write-WidgetStatus -Status $status
+}
+
+function Start-WidgetProcessNow {
+    $task = Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
+    if (-not $task) {
+        throw "Task $TaskName is not installed."
+    }
+    if (@(Get-WidgetProcessList).Count -gt 0) {
+        return
+    }
+    Start-ScheduledTask -TaskName $TaskName
+    for ($attempt = 0; $attempt -lt 60; $attempt++) {
+        Start-Sleep -Milliseconds 250
+        if (@(Get-WidgetProcessList).Count -eq 1) {
+            return
+        }
+        $currentTask = Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
+        if (-not $currentTask -or $currentTask.State -ne "Running") {
+            break
+        }
+    }
+    throw "The widget process did not start."
+}
+
+function Set-WidgetManualHidden {
+    param([bool]$Hidden)
+
+    $settings = Read-LifecycleSettings -Path $LifecycleSettingsPath
+    $settings.ManualHidden = $Hidden
+    $settings.FullShutdown = $false
+    Save-LifecycleSettingsState -Settings $settings
+
+    Start-SupervisorTask
+    Start-WidgetProcessNow
+    $ready = $false
+    for ($attempt = 0; $attempt -lt 40; $attempt++) {
+        Start-Sleep -Milliseconds 100
+        $runtime = Get-WidgetRuntimeState
+        $window = Get-WidgetWindowInspection -Runtime $runtime
+        if (
+            $runtime -and
+            [bool]$runtime.manualHidden -eq $Hidden -and
+            $window -and
+            [bool]$window.visible -ne $Hidden
+        ) {
+            $ready = $true
+            break
+        }
+    }
+    $state = if ($Hidden) { "hidden" } else { "shown" }
+    Write-ManagerLog "widget_manual_$state process=$($settings.ProcessName)"
+    $status = Get-WidgetStatus
+    Write-WidgetStatus -Status $status
+    if (-not $ready) {
+        throw "The widget surface did not reach manual-hidden=$Hidden."
+    }
+}
+
+function Invoke-HiddenDashboardStop {
+    if (-not (Test-Path -LiteralPath $DashboardManagerPath)) {
+        throw "Dashboard manager was not found at $DashboardManagerPath"
+    }
+    $startInfo = New-Object System.Diagnostics.ProcessStartInfo
+    $startInfo.FileName = Join-Path $env:WINDIR "System32\WindowsPowerShell\v1.0\powershell.exe"
+    $startInfo.Arguments = (
+        '-NoProfile -NonInteractive -ExecutionPolicy Bypass -File "{0}" -Action stop' -f `
+        $DashboardManagerPath
+    )
+    $startInfo.UseShellExecute = $false
+    $startInfo.CreateNoWindow = $true
+    $startInfo.WindowStyle = [System.Diagnostics.ProcessWindowStyle]::Hidden
+    $process = [System.Diagnostics.Process]::Start($startInfo)
+    $process.WaitForExit()
+    if ($process.ExitCode -ne 0) {
+        throw "Dashboard stop helper exited with code $($process.ExitCode)."
+    }
+    $process.Dispose()
+}
+
+function Invoke-WidgetFullShutdown {
+    $settings = Read-LifecycleSettings -Path $LifecycleSettingsPath
+    $settings.AutoFollow = $false
+    $settings.ManualHidden = $false
+    $settings.FullShutdown = $true
+    Save-LifecycleSettingsState -Settings $settings
+    Write-ManagerLog "full_shutdown_requested"
+
+    try {
+        Invoke-HiddenDashboardStop
+    } catch {
+        Write-ManagerLog "full_shutdown_dashboard_error error=$($_.Exception.Message)"
+    }
+    Stop-SupervisorTask
+    Stop-WidgetTask -KeepSupervisor | Out-Null
+    Write-ManagerLog "full_shutdown_completed"
 }
 
 function Write-LifecycleStatus {
@@ -1259,6 +1386,8 @@ function Write-LifecycleStatus {
             managedByTaskScheduler = [bool]$lifecycle.managedByTaskScheduler
             taskSchedulerAncestor = [bool]$lifecycle.taskSchedulerAncestor
             autoFollow = [bool]$lifecycle.settings.AutoFollow
+            manualHidden = [bool]$lifecycle.settings.ManualHidden
+            fullShutdown = [bool]$lifecycle.settings.FullShutdown
             processName = [string]$lifecycle.targetProcessName
             targetProcesses = @($lifecycle.targetProcesses)
             widgetProcessCount = [int]$lifecycle.widgetProcessCount
@@ -1286,6 +1415,8 @@ function Write-LifecycleStatus {
     Write-Host "Supervisor status: $($lifecycle.status)"
     Write-Host "Supervisor task: $($lifecycle.taskName)"
     Write-Host "Auto-follow: $($lifecycle.settings.AutoFollow)"
+    Write-Host "Manual hidden: $($lifecycle.settings.ManualHidden)"
+    Write-Host "Full shutdown state: $($lifecycle.settings.FullShutdown)"
     Write-Host "Target process: $($lifecycle.targetProcessName)"
     Write-Host "Target processes: $($lifecycle.targetProcesses.Count)"
     Write-Host "Widget processes: $($lifecycle.widgetProcessCount)"
@@ -1346,7 +1477,10 @@ function Invoke-WidgetValidation {
         lifecycleCommands = @(
             "enable-autofollow",
             "disable-autofollow",
-            "lifecycle-status"
+            "lifecycle-status",
+            "hide-widget",
+            "show-widget",
+            "full-shutdown"
         )
     }
     if ($Json) {
@@ -1419,6 +1553,7 @@ try {
                 (
                     $status.lifecycle.followState -eq "following" -or
                     $status.lifecycle.followState -eq "waiting-for-cc-switch" -or
+                    $status.lifecycle.followState -eq "manual-hidden" -or
                     $status.lifecycle.followState -eq "disabled"
                 )
             )
@@ -1445,6 +1580,9 @@ try {
         "disable-autostart" { Set-WidgetAutoFollow -Enabled $false }
         "enable-autofollow" { Set-WidgetAutoFollow -Enabled $true }
         "disable-autofollow" { Set-WidgetAutoFollow -Enabled $false }
+        "hide-widget" { Set-WidgetManualHidden -Hidden $true }
+        "show-widget" { Set-WidgetManualHidden -Hidden $false }
+        "full-shutdown" { Invoke-WidgetFullShutdown }
         "lifecycle-status" {
             $lifecycle = Get-SupervisorStatus
             Write-LifecycleStatus
