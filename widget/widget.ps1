@@ -28,6 +28,7 @@ $script:TrayBitmap = $null
 $script:RefreshTimer = $null
 $script:RetryTimer = $null
 $script:InteractionTimer = $null
+$script:ActivityTimer = $null
 $script:HttpClient = $null
 $script:Settings = $null
 $script:LastUsage = $null
@@ -459,26 +460,31 @@ function Update-WidgetCue {
 
 $script:MascotDefinitions = [ordered]@{
     MascotDs = @{
-        Family = "ds"; Name = "DeepSeek"; Glow = "MascotDsGlow"
+        Family = "ds"; Name = "DeepSeek"; Glow = "MascotDsGlow"; Select = "MascotDsSelect"
         IdlePlate = "#DCE8FF"; ActivePlate = "#2A4BE6"; ActiveRing = "#1B39C8"
+        FocusRing = "#2A4BE6"
     }
     MascotClaude = @{
-        Family = "claude"; Name = "Claude"; Glow = "MascotClaudeGlow"
+        Family = "claude"; Name = "Claude"; Glow = "MascotClaudeGlow"; Select = "MascotClaudeSelect"
         IdlePlate = "#FFE8D9"; ActivePlate = "#F45806"; ActiveRing = "#D9430A"
+        FocusRing = "#F45806"
     }
     MascotGpt = @{
-        Family = "gpt"; Name = "GPT"; Glow = "MascotGptGlow"
+        Family = "gpt"; Name = "GPT"; Glow = "MascotGptGlow"; Select = "MascotGptSelect"
         IdlePlate = "#E4D9FF"; ActivePlate = "#6B46E0"; ActiveRing = "#5B2BD6"
+        FocusRing = "#7C52E8"
         ArtOutline = "MascotGptBody"; IdleOutline = "#C9B6F5"; ActiveOutline = "#5B2BD6"
         IdleOutlineThickness = 1.2; ActiveOutlineThickness = 2
     }
     MascotGrok = @{
-        Family = "grok"; Name = "Grok"; Glow = "MascotGrokGlow"
-        IdlePlate = "#DADAE3"; ActivePlate = "#23232B"; ActiveRing = "#101016"
+        Family = "grok"; Name = "Grok"; Glow = "MascotGrokGlow"; Select = "MascotGrokSelect"
+        IdlePlate = "#DADAE3"; ActivePlate = "#23232B"; ActiveRing = "#2B2B33"
+        FocusRing = "#101016"
     }
     MascotGemini = @{
-        Family = "gemini"; Name = "Gemini"; Glow = "MascotGeminiGlow"
+        Family = "gemini"; Name = "Gemini"; Glow = "MascotGeminiGlow"; Select = "MascotGeminiSelect"
         IdlePlate = "#E6D8FF"; ActivePlate = "#5C26C6"; ActiveRing = "#5A21C8"
+        FocusRing = "#7A3FE0"
     }
 }
 
@@ -497,49 +503,43 @@ function Set-WidgetMascotState {
             continue
         }
         $def = $script:MascotDefinitions[$controlName]
-        $selected = $filter -contains $def.Family
-        $active = $Families -contains $def.Family
-        # A family with requests keeps the vivid treatment unless an exclusive
-        # filter selection is already dimming its avatar.
-        $highlight = $active -and (-not $filtering -or $selected)
-        if ($filtering) {
-            $element.Opacity = if ($selected) { 1.0 } else { 0.4 }
-            $element.BorderBrush = if ($selected) {
-                $script:WidgetBrushConverter.ConvertFromString("#6C7DF0")
-            } else {
-                $script:WidgetBrushConverter.ConvertFromString("#FFFFFF")
-            }
-            $element.BorderThickness = if ($selected) {
-                New-Object System.Windows.Thickness 2
-            } else {
-                New-Object System.Windows.Thickness 1.5
-            }
-            $stateText = if ($selected) {
-                "已选中，再点一次取消（可多选）"
-            } elseif ($active) {
-                "正在使用，点击加入筛选"
-            } else {
-                "点击加入筛选"
-            }
+        $selected = $filtering -and ($filter -contains $def.Family)
+        $recent = $Families -contains $def.Family
+        # Three contrast tiers: filter selection outranks recency, and recency
+        # outranks a family without a request in the recency window.
+        if ($selected) {
+            $element.Opacity = 1.0
+            $ring = [string]$def.FocusRing
+            $element.BorderThickness = New-Object System.Windows.Thickness 2.5
+            $plate = [string]$def.ActivePlate
+            $glowOpacity = 1.0
+            $selectOpacity = 1.0
+            $outlineActive = $true
+        } elseif ($recent) {
+            $element.Opacity = 1.0
+            $ring = [string]$def.ActiveRing
+            $element.BorderThickness = New-Object System.Windows.Thickness 2
+            $plate = [string]$def.IdlePlate
+            $glowOpacity = 0.0
+            $selectOpacity = 0.0
+            $outlineActive = $true
         } else {
-            $element.Opacity = if ($active) { 1.0 } else { 0.32 }
-            $ring = if ($active) { [string]$def.ActiveRing } else { "#FFFFFF" }
-            $element.BorderBrush = $script:WidgetBrushConverter.ConvertFromString($ring)
-            $element.BorderThickness = if ($active) {
-                New-Object System.Windows.Thickness 2
-            } else {
-                New-Object System.Windows.Thickness 1.5
-            }
-            $stateText = if ($active) { "正在使用，点击只看该模型" } else { "未使用，点击只看该模型" }
+            $element.Opacity = 0.32
+            $ring = "#FFFFFF"
+            $element.BorderThickness = New-Object System.Windows.Thickness 1.5
+            $plate = [string]$def.IdlePlate
+            $glowOpacity = 0.0
+            $selectOpacity = 0.0
+            $outlineActive = $false
         }
-        $plate = if ($highlight) { [string]$def.ActivePlate } else { [string]$def.IdlePlate }
+        $element.BorderBrush = $script:WidgetBrushConverter.ConvertFromString($ring)
         $element.Background = $script:WidgetBrushConverter.ConvertFromString($plate)
         if ($def.ContainsKey("ArtOutline")) {
             $artOutline = $script:Window.FindName([string]$def.ArtOutline)
             if ($null -ne $artOutline) {
-                $outline = if ($highlight) { [string]$def.ActiveOutline } else { [string]$def.IdleOutline }
+                $outline = if ($outlineActive) { [string]$def.ActiveOutline } else { [string]$def.IdleOutline }
                 $artOutline.Stroke = $script:WidgetBrushConverter.ConvertFromString($outline)
-                $artOutline.StrokeThickness = if ($highlight) {
+                $artOutline.StrokeThickness = if ($outlineActive) {
                     [double]$def.ActiveOutlineThickness
                 } else {
                     [double]$def.IdleOutlineThickness
@@ -548,9 +548,21 @@ function Set-WidgetMascotState {
         }
         $glow = $script:Window.FindName([string]$def.Glow)
         if ($null -ne $glow) {
-            $glow.Opacity = if ($highlight) { 1.0 } else { 0.0 }
+            $glow.Opacity = $glowOpacity
         }
-        $element.ToolTip = "$($def.Name) · $stateText"
+        $select = $script:Window.FindName([string]$def.Select)
+        if ($null -ne $select) {
+            $select.Opacity = $selectOpacity
+        }
+        $recentText = if ($recent) { "最近 1 分钟有请求" } else { "最近 1 分钟无请求" }
+        $stateText = if ($selected) {
+            "已选中，再点一次取消（可多选）"
+        } elseif ($filtering) {
+            "点击加入筛选"
+        } else {
+            "点击只看该模型"
+        }
+        $element.ToolTip = "$($def.Name) · $recentText，$stateText"
     }
 }
 
@@ -836,6 +848,31 @@ function Schedule-WidgetRefreshRetry {
     $script:RetryTimer.Start()
 }
 
+function Refresh-WidgetActivity {
+    if ($script:Exiting) {
+        return
+    }
+    try {
+        # Recency is anchored to real request timestamps on the dashboard, so it
+        # stays independent of the selected statistics window and family filter.
+        $uri = "$script:ApiBaseUrl/api/activity?window=$script:WidgetActivityWindowSeconds"
+        $response = $script:HttpClient.GetAsync($uri).GetAwaiter().GetResult()
+        $response.EnsureSuccessStatusCode() | Out-Null
+        $json = $response.Content.ReadAsStringAsync().GetAwaiter().GetResult()
+        $activity = ConvertFrom-WidgetActivityJson -Json $json
+        $families = @($activity.Families)
+        $previous = (@($script:LastActiveFamilies) -join ",")
+        Set-WidgetMascotState -Families $families
+        if ($previous -ne ($families -join ",")) {
+            $changeMessage = "activity_changed window_seconds=$($activity.WindowSeconds) recent_models=$(@($activity.Models) -join ',') recent_families=$($families -join ',') latest_request_at=$($activity.LatestRequestAt)"
+            Write-WidgetLog -Level "info" -Message $changeMessage
+        }
+    } catch {
+        $message = $_.Exception.Message.Replace("`r", " ").Replace("`n", " ")
+        Write-WidgetLog -Level "warn" -Message "activity_failed error=$message"
+    }
+}
+
 function Refresh-WidgetUsage {
     param(
         [bool]$AllowLauncherStart = $true
@@ -879,14 +916,15 @@ function Refresh-WidgetUsage {
             $detailToolTip = Get-WidgetDetailToolTip -Usage $usage -Prefix $tooltipPrefix
             $script:LastUsage = $usage
             $script:LastSuccessAt = (Get-Date).ToUniversalTime().ToString("o")
-            Set-WidgetMascotState -Families @($usage.ActiveFamilies)
+            # Avatar recency comes from request timestamps, never from period totals.
+            Refresh-WidgetActivity
             Set-WidgetTextRows `
                 -Row1 $rows.Row1 `
                 -Row2 $rows.Row2 `
                 -State "connected" `
                 -RateToolTip $rateToolTip `
                 -DetailToolTip $detailToolTip
-            Write-WidgetLog -Level "info" -Message "refresh_ok period=$periodName family_filter=$filterFamilies total_tokens=$($usage.TotalTokens) cache_hit_rate=$($usage.CacheHitRate) cost_cny=$($usage.CostCny) usd_to_cny=$($usage.RateCny) rate_source=$($usage.RateSource) rate_state=$($usage.RateState) active_models=$(@($usage.ActiveFamilies) -join ',')"
+            Write-WidgetLog -Level "info" -Message "refresh_ok period=$periodName family_filter=$filterFamilies total_tokens=$($usage.TotalTokens) cache_hit_rate=$($usage.CacheHitRate) cost_cny=$($usage.CostCny) usd_to_cny=$($usage.RateCny) rate_source=$($usage.RateSource) rate_state=$($usage.RateState)"
         } catch {
             $message = $_.Exception.Message.Replace("`r", " ").Replace("`n", " ")
             Write-WidgetLog -Level "warn" -Message "refresh_failed period=$periodName error=$message"
@@ -1407,6 +1445,12 @@ function Initialize-WidgetWindow {
                                 </RadialGradientBrush>
                             </Ellipse.Fill>
                         </Ellipse>
+                        <Ellipse x:Name="MascotDsSelect"
+                                 Margin="-2"
+                                 Stroke="#FFFFFF"
+                                 StrokeThickness="1.2"
+                                 Opacity="0"
+                                 IsHitTestVisible="False" />
                         <Border x:Name="MascotDs"
                                 Width="16"
                                 Height="16"
@@ -1441,6 +1485,12 @@ function Initialize-WidgetWindow {
                                 </RadialGradientBrush>
                             </Ellipse.Fill>
                         </Ellipse>
+                        <Ellipse x:Name="MascotClaudeSelect"
+                                 Margin="-2"
+                                 Stroke="#FFFFFF"
+                                 StrokeThickness="1.2"
+                                 Opacity="0"
+                                 IsHitTestVisible="False" />
                         <Border x:Name="MascotClaude"
                                 Width="16"
                                 Height="16"
@@ -1476,6 +1526,12 @@ function Initialize-WidgetWindow {
                                 </RadialGradientBrush>
                             </Ellipse.Fill>
                         </Ellipse>
+                        <Ellipse x:Name="MascotGptSelect"
+                                 Margin="-2"
+                                 Stroke="#FFFFFF"
+                                 StrokeThickness="1.2"
+                                 Opacity="0"
+                                 IsHitTestVisible="False" />
                         <Border x:Name="MascotGpt"
                                 Width="16"
                                 Height="16"
@@ -1511,6 +1567,12 @@ function Initialize-WidgetWindow {
                                 </RadialGradientBrush>
                             </Ellipse.Fill>
                         </Ellipse>
+                        <Ellipse x:Name="MascotGrokSelect"
+                                 Margin="-2"
+                                 Stroke="#FFFFFF"
+                                 StrokeThickness="1.2"
+                                 Opacity="0"
+                                 IsHitTestVisible="False" />
                         <Border x:Name="MascotGrok"
                                 Width="16"
                                 Height="16"
@@ -1545,6 +1607,12 @@ function Initialize-WidgetWindow {
                                 </RadialGradientBrush>
                             </Ellipse.Fill>
                         </Ellipse>
+                        <Ellipse x:Name="MascotGeminiSelect"
+                                 Margin="-2"
+                                 Stroke="#FFFFFF"
+                                 StrokeThickness="1.2"
+                                 Opacity="0"
+                                 IsHitTestVisible="False" />
                         <Border x:Name="MascotGemini"
                                 Width="16"
                                 Height="16"
@@ -1739,6 +1807,13 @@ function Initialize-WidgetTimers {
     })
     $script:RefreshTimer.Start()
 
+    $script:ActivityTimer = New-Object System.Windows.Threading.DispatcherTimer
+    $script:ActivityTimer.Interval = [TimeSpan]::FromSeconds(15)
+    $script:ActivityTimer.Add_Tick({
+        Refresh-WidgetActivity
+    })
+    $script:ActivityTimer.Start()
+
     $script:InteractionTimer = New-Object System.Windows.Threading.DispatcherTimer
     $script:InteractionTimer.Interval = [TimeSpan]::FromMilliseconds(180)
     $script:InteractionTimer.Add_Tick({
@@ -1758,6 +1833,9 @@ function Exit-Widget {
         }
         if ($script:RetryTimer) {
             $script:RetryTimer.Stop()
+        }
+        if ($script:ActivityTimer) {
+            $script:ActivityTimer.Stop()
         }
         if ($script:InteractionTimer) {
             $script:InteractionTimer.Stop()
@@ -1929,6 +2007,7 @@ namespace CcsWidgetNative {
     $initialRows = Get-WidgetDisplayRows -State "loading"
     Set-WidgetTextRows -Row1 $initialRows.Row1 -Row2 $initialRows.Row2 -State "loading"
     $script:Window.Dispatcher.BeginInvoke([Action]{
+        Refresh-WidgetActivity
         Refresh-WidgetUsage
     }) | Out-Null
 

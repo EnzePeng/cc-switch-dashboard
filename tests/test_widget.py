@@ -63,6 +63,7 @@ class WidgetCommonTests(unittest.TestCase):
 
     def test_widget_uses_api_and_separate_scheduled_task(self) -> None:
         widget = WIDGET_SCRIPT.read_text(encoding="utf-8")
+        common = (ROOT / "widget" / "widget-common.ps1").read_text(encoding="utf-8")
         manager = WIDGET_MANAGER.read_text(encoding="utf-8")
         supervisor = WIDGET_SUPERVISOR.read_text(encoding="utf-8")
         lifecycle = LIFECYCLE_COMMON.read_text(encoding="utf-8")
@@ -74,6 +75,7 @@ class WidgetCommonTests(unittest.TestCase):
         for mascot in ("MascotDs", "MascotClaude", "MascotGpt", "MascotGrok", "MascotGemini"):
             self.assertIn(f'x:Name="{mascot}"', widget)
             self.assertIn(f'x:Name="{mascot}Glow"', widget)
+            self.assertIn(f'x:Name="{mascot}Select"', widget)
         mascot_order = [
             widget.index(f'x:Name="{mascot}Glow"')
             for mascot in ("MascotDs", "MascotClaude", "MascotGpt", "MascotGrok", "MascotGemini")
@@ -82,6 +84,17 @@ class WidgetCommonTests(unittest.TestCase):
         self.assertIn("ActivePlate", widget)
         self.assertIn("ActiveRing", widget)
         self.assertIn("MascotGptBody", widget)
+        self.assertIn("Refresh-WidgetActivity", widget)
+        self.assertIn("/api/activity?window=$script:WidgetActivityWindowSeconds", widget)
+        self.assertIn("WidgetActivityWindowSeconds = 60", common)
+        self.assertIn("ConvertFrom-WidgetActivityJson", common)
+        self.assertIn("Get-WidgetRecentFamilies", common)
+        self.assertNotIn("Get-WidgetActiveFamilies", common)
+        self.assertNotIn("$usage.ActiveFamilies", widget)
+        self.assertIn("最近 1 分钟有请求", widget)
+        self.assertIn("最近 1 分钟无请求", widget)
+        self.assertNotIn("正在使用", widget)
+        self.assertNotIn("未使用", widget)
         self.assertIn("Toggle-WidgetModelFilter", widget)
         self.assertIn("family=$filterFamilies", widget)
         self.assertIn("模型筛选", widget)

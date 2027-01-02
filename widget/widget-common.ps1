@@ -8,6 +8,7 @@ $script:WidgetDockThreshold = 8.0
 $script:WidgetMinRecentMinutes = 1
 $script:WidgetMaxRecentMinutes = 1440
 $script:WidgetDefaultRecentMinutes = 5
+$script:WidgetActivityWindowSeconds = 60
 
 function New-WidgetRect {
     param(
@@ -166,11 +167,6 @@ function ConvertFrom-WidgetUsageJson {
         }
     }
 
-    $activeFamilies = @()
-    if ($payload.PSObject.Properties["by_model"] -and $null -ne $payload.by_model) {
-        $activeFamilies = Get-WidgetActiveFamilies -Models $payload.by_model
-    }
-
     if (-not $payload.totals.PSObject.Properties["total_tokens"]) {
         throw "Usage response is missing totals.total_tokens."
     }
@@ -204,13 +200,76 @@ function ConvertFrom-WidgetUsageJson {
         InputTokens = $optionalTotals["input_tokens"]
         OutputTokens = $optionalTotals["output_tokens"]
         CacheReadTokens = $optionalTotals["cache_read_tokens"]
-        ActiveFamilies = $activeFamilies
         GeneratedAt = $generatedAt
         RateCny = $rateCny
         RateSource = $rateSource
         RateState = $rateState
         RateProvider = $rateProvider
         RateWarning = $rateWarning
+    }
+}
+
+function ConvertFrom-WidgetActivityJson {
+    param([string]$Json)
+
+    if ([string]::IsNullOrWhiteSpace($Json)) {
+        throw "Activity response was empty."
+    }
+    try {
+        $payload = $Json | ConvertFrom-Json
+    } catch {
+        throw "Activity response was not valid JSON."
+    }
+    if (
+        $null -eq $payload -or
+        -not $payload.PSObject.Properties["window_seconds"] -or
+        -not $payload.PSObject.Properties["models"]
+    ) {
+        throw "Activity response is missing window_seconds or models."
+    }
+
+    $windowSeconds = 0
+    if (
+        -not [int]::TryParse(
+            [string]$payload.window_seconds,
+            [ref]$windowSeconds
+        ) -or
+        $windowSeconds -lt 1
+    ) {
+        throw "Activity response contained an invalid window_seconds."
+    }
+
+    $models = New-Object System.Collections.ArrayList
+    foreach ($entry in @($payload.models)) {
+        if ($null -eq $entry -or [string]::IsNullOrWhiteSpace([string]$entry)) {
+            continue
+        }
+        [void]$models.Add([string]$entry)
+    }
+
+    $generatedAt = $null
+    if (
+        $payload.PSObject.Properties["generated_at"] -and
+        -not [string]::IsNullOrWhiteSpace([string]$payload.generated_at)
+    ) {
+        $generatedAt = [string]$payload.generated_at
+    }
+    $latestRequestAt = $null
+    if (
+        $payload.PSObject.Properties["freshness"] -and
+        $null -ne $payload.freshness -and
+        $payload.freshness.PSObject.Properties["latest_request_at"] -and
+        -not [string]::IsNullOrWhiteSpace([string]$payload.freshness.latest_request_at)
+    ) {
+        $latestRequestAt = [string]$payload.freshness.latest_request_at
+    }
+
+    return [pscustomobject][ordered]@{
+        WindowSeconds = [int]$windowSeconds
+        Models = @($models.ToArray())
+        Families = @(Get-WidgetRecentFamilies -Models @($models.ToArray()))
+        GeneratedAt = $generatedAt
+        LatestRequestAt = $latestRequestAt
     }
 }
 
@@ -356,31 +415,27 @@ function Get-WidgetModelFamily {
     return $null
 }
 
-function Get-WidgetActiveFamilies {
+function Get-WidgetRecentFamilies {
     param($Models)
 
-    $active = New-Object System.Collections.ArrayList
+    $families = New-Object System.Collections.ArrayList
     foreach ($model in @($Models)) {
-        if ($null -eq $model -or -not $model.PSObject.Properties["model"]) {
+        if ($null -eq $model) {
             continue
         }
-        $requests = 1.0
-        if ($model.PSObject.Properties["request_count"] -and $null -ne $model.request_count) {
-            try {
-                $requests = ConvertTo-WidgetFiniteDouble -Value $model.request_count -FieldName "by_model.request_count"
-            } catch {
-                $requests = 0.0
-            }
+        $name = [string]$model
+        if ($model.PSObject.Properties["model"]) {
+            $name = [string]$model.model
         }
-        if ($requests -le 0) {
+        if ([string]::IsNullOrWhiteSpace($name)) {
             continue
         }
-        $family = Get-WidgetModelFamily -Model ([string]$model.model)
-        if ($family -and -not $active.Contains($family)) {
-            [void]$active.Add($family)
+        $family = Get-WidgetModelFamily -Model $name
+        if ($family -and -not $families.Contains($family)) {
+            [void]$families.Add($family)
         }
     }
-    return ,@($active.ToArray())
+    return $families.ToArray()
 }
 
 function Get-WidgetPeriodName {

@@ -65,6 +65,9 @@ MODEL_FAMILY_ALIASES = {
     "x-ai": "grok",
     "google": "gemini",
 }
+ACTIVITY_DEFAULT_WINDOW_SECONDS = 60
+ACTIVITY_MIN_WINDOW_SECONDS = 1
+ACTIVITY_MAX_WINDOW_SECONDS = 3600
 
 
 def normalize_model_families(values: Optional[Sequence[str]]) -> Tuple[str, ...]:
@@ -617,6 +620,37 @@ def date_epochs(start_date: date, end_date: date) -> Tuple[int, int]:
     return int(start_at.timestamp()), int(end_exclusive.timestamp())
 
 
+def parse_activity_window(params: Mapping[str, Sequence[str]]) -> int:
+    """Parse the /api/activity window in seconds; range and family filters are rejected."""
+
+    unsupported = sorted(name for name in params if name != "window")
+    if unsupported:
+        raise ApiValidationError(
+            "unsupported_parameter",
+            "活动接口只接受 window 参数（秒），不接受日期区间或模型家族筛选。",
+        )
+    values = params.get("window")
+    if not values:
+        return ACTIVITY_DEFAULT_WINDOW_SECONDS
+    if len(values) != 1:
+        raise ApiValidationError("duplicate_parameter", "参数 window 只能提供一次。")
+    text = str(values[0] or "").strip()
+    if text == "":
+        return ACTIVITY_DEFAULT_WINDOW_SECONDS
+    if not re.fullmatch(r"[0-9]+", text):
+        raise ApiValidationError(
+            "invalid_window",
+            f"window 必须是 {ACTIVITY_MIN_WINDOW_SECONDS} 到 {ACTIVITY_MAX_WINDOW_SECONDS} 之间的整数秒数。",
+        )
+    window_seconds = int(text)
+    if window_seconds < ACTIVITY_MIN_WINDOW_SECONDS or window_seconds > ACTIVITY_MAX_WINDOW_SECONDS:
+        raise ApiValidationError(
+            "invalid_window",
+            f"window 必须是 {ACTIVITY_MIN_WINDOW_SECONDS} 到 {ACTIVITY_MAX_WINDOW_SECONDS} 之间的整数秒数。",
+        )
+    return window_seconds
+
+
 def epoch_to_date(epoch_seconds: int) -> date:
     return datetime.fromtimestamp(int(epoch_seconds), tz=SHANGHAI_TZ).date()
 
@@ -702,7 +736,27 @@ def _bucket_from_row(row: sqlite3.Row, rate: Decimal, total_cost: Decimal) -> Di
     }
 
 
-USAGE_CTE = """
+MODEL_FAMILY_CASE_SQL = """
+        CASE
+            WHEN lower(COALESCE(model, '')) LIKE '%claude%' THEN 'claude'
+            WHEN lower(COALESCE(model, '')) LIKE '%deepseek%'
+                OR lower(COALESCE(model, '')) = 'ds'
+                OR lower(COALESCE(model, '')) LIKE 'ds-%'
+                OR lower(COALESCE(model, '')) LIKE 'ds\_%' ESCAPE '\\'
+                THEN 'ds'
+            WHEN lower(COALESCE(model, '')) LIKE '%gpt%'
+                OR lower(COALESCE(model, '')) LIKE '%codex%'
+                OR lower(COALESCE(model, '')) LIKE '%chatgpt%'
+                OR lower(COALESCE(model, '')) LIKE '%openai%'
+                THEN 'gpt'
+            WHEN lower(COALESCE(model, '')) LIKE '%grok%' THEN 'grok'
+            WHEN lower(COALESCE(model, '')) LIKE '%gemini%' THEN 'gemini'
+            ELSE NULL
+        END
+    """
+
+
+USAGE_CTE = f"""
 WITH ranged AS (
     SELECT
         app_type,
@@ -719,22 +773,7 @@ WITH ranged AS (
             WHEN input_token_semantics = 1 THEN input_tokens
             ELSE input_tokens + cache_read_tokens + cache_creation_tokens
         END AS normalized_input_tokens,
-        CASE
-            WHEN lower(COALESCE(model, '')) LIKE '%claude%' THEN 'claude'
-            WHEN lower(COALESCE(model, '')) LIKE '%deepseek%'
-                OR lower(COALESCE(model, '')) = 'ds'
-                OR lower(COALESCE(model, '')) LIKE 'ds-%'
-                OR lower(COALESCE(model, '')) LIKE 'ds\_%' ESCAPE '\\'
-                THEN 'ds'
-            WHEN lower(COALESCE(model, '')) LIKE '%gpt%'
-                OR lower(COALESCE(model, '')) LIKE '%codex%'
-                OR lower(COALESCE(model, '')) LIKE '%chatgpt%'
-                OR lower(COALESCE(model, '')) LIKE '%openai%'
-                THEN 'gpt'
-            WHEN lower(COALESCE(model, '')) LIKE '%grok%' THEN 'grok'
-            WHEN lower(COALESCE(model, '')) LIKE '%gemini%' THEN 'gemini'
-            ELSE NULL
-        END AS model_family
+        {MODEL_FAMILY_CASE_SQL} AS model_family
     FROM proxy_request_logs
     WHERE created_at >= ? AND created_at < ?
 )
@@ -1125,6 +1164,76 @@ def database_meta(
     }
 
 
+def activity_snapshot(
+    db_path: Path,
+    window_seconds: int = ACTIVITY_DEFAULT_WINDOW_SECONDS,
+    now: Optional[datetime] = None,
+) -> Dict[str, Any]:
+    """Report model families that logged a request inside the recency window.
+
+    The window is anchored to the current server time and deliberately ignores
+    the selected statistics range and model-family filter, so avatars reflect
+    live usage instead of period totals. A request whose age is exactly
+    ``window_seconds`` still counts as recent.
+    """
+
+    if window_seconds < ACTIVITY_MIN_WINDOW_SECONDS or window_seconds > ACTIVITY_MAX_WINDOW_SECONDS:
+        raise ApiValidationError(
+            "invalid_window",
+            f"window 必须是 {ACTIVITY_MIN_WINDOW_SECONDS} 到 {ACTIVITY_MAX_WINDOW_SECONDS} 之间的整数秒数。",
+        )
+    captured = normalize_captured_now(now)
+    now_epoch = int(captured.timestamp())
+    lower_epoch = now_epoch - int(window_seconds)
+    connection = connect_readonly(db_path)
+    try:
+        rows = connection.execute(
+            f"""
+            SELECT
+                model,
+                {MODEL_FAMILY_CASE_SQL} AS model_family,
+                MAX(created_at) AS latest_request_at
+            FROM proxy_request_logs
+            WHERE created_at >= ? AND created_at <= ?
+            GROUP BY model
+            """,
+            (lower_epoch, now_epoch),
+        ).fetchall()
+    finally:
+        connection.close()
+
+    known_rows = sorted(
+        (
+            row
+            for row in rows
+            if row["model"] and str(row["model_family"]) in MODEL_FAMILY_VALUES
+        ),
+        key=lambda row: (
+            MODEL_FAMILY_VALUES.index(str(row["model_family"])),
+            str(row["model"]).lower(),
+        ),
+    )
+    families = [
+        value
+        for value in MODEL_FAMILY_VALUES
+        if any(str(row["model_family"]) == value for row in known_rows)
+    ]
+    models = [str(row["model"]) for row in known_rows]
+    latest_request_at = max(
+        (row["latest_request_at"] for row in known_rows),
+        default=None,
+    )
+    return {
+        "mode": "activity",
+        "window_seconds": int(window_seconds),
+        "timezone": TIMEZONE_NAME,
+        "families": families,
+        "models": models,
+        "generated_at": iso_utc(captured),
+        "freshness": {"latest_request_at": epoch_to_iso(latest_request_at)},
+    }
+
+
 def health_snapshot(db_path: Path) -> Dict[str, Any]:
     connection = connect_readonly(db_path)
     try:
@@ -1241,6 +1350,9 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
         if path == "/api/usage":
             self._handle_usage(parsed.query)
             return
+        if path == "/api/activity":
+            self._handle_activity(parsed.query)
+            return
         if path.startswith("/api/"):
             self._send_error_json(HTTPStatus.NOT_FOUND, "not_found", "接口不存在。")
             return
@@ -1355,6 +1467,34 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
                 HTTPStatus.INTERNAL_SERVER_ERROR,
                 "internal_error",
                 "生成用量数据时发生内部错误。",
+            )
+            return
+        self._send_json(HTTPStatus.OK, payload)
+
+    def _handle_activity(self, query: str) -> None:
+        try:
+            params = parse_qs(query, keep_blank_values=True)
+            window_seconds = parse_activity_window(params)
+            payload = activity_snapshot(
+                self.server.db_path,
+                window_seconds=window_seconds,
+            )
+        except ApiValidationError as exc:
+            self._send_error_json(exc.status, exc.code, exc.message)
+            return
+        except (FileNotFoundError, sqlite3.Error):
+            self._send_error_json(
+                HTTPStatus.SERVICE_UNAVAILABLE,
+                "database_unavailable",
+                "无法读取 CC Switch 数据库，请确认 CC Switch 已安装并已产生请求日志。",
+            )
+            return
+        except Exception:
+            traceback.print_exc()
+            self._send_error_json(
+                HTTPStatus.INTERNAL_SERVER_ERROR,
+                "internal_error",
+                "读取最近请求活动时发生内部错误。",
             )
             return
         self._send_json(HTTPStatus.OK, payload)

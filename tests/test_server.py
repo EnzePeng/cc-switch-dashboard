@@ -13,6 +13,7 @@ from decimal import Decimal
 from pathlib import Path
 
 from server import (
+    activity_snapshot,
     ApiValidationError,
     CCRateResolver,
     DashboardHTTPServer,
@@ -23,8 +24,10 @@ from server import (
     connect_readonly,
     database_meta,
     normalize_captured_now,
+    parse_activity_window,
     parse_usage_request,
     parse_usage_query,
+    utc_now,
     validate_date_range,
 )
 from server import _cache_hit_rate
@@ -250,6 +253,56 @@ def create_rolling_fixture(path: Path) -> None:
             ) VALUES (?, 'fixture', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             rows,
+        )
+        connection.commit()
+    finally:
+        connection.close()
+
+
+ACTIVITY_OFFSETS = {
+    "now": 0,
+    "boundary": -60,
+    "recent": -59,
+    "stale": -61,
+    "wide": -3600,
+    "unknown": -12,
+    "future": 30,
+}
+
+
+def create_activity_fixture(path: Path, now: datetime, offsets=None) -> None:
+    effective = dict(ACTIVITY_OFFSETS)
+    if offsets:
+        effective.update(offsets)
+    now_epoch = int(now.timestamp())
+    rows = [
+        ("activity-now", "gpt-5-codex", effective["now"]),
+        ("activity-boundary", "deepseek-chat", effective["boundary"]),
+        ("activity-recent", "claude-opus-5", effective["recent"]),
+        ("activity-stale", "grok-4", effective["stale"]),
+        ("activity-wide", "gemini-3-pro", effective["wide"]),
+        ("activity-unknown", "glm-4", effective["unknown"]),
+        ("activity-future", "ds-v3", effective["future"]),
+    ]
+    connection = sqlite3.connect(path)
+    try:
+        connection.executescript(SCHEMA)
+        connection.executemany(
+            """
+            INSERT INTO proxy_request_logs (
+                request_id,
+                provider_id,
+                app_type,
+                model,
+                created_at,
+                status_code,
+                input_token_semantics
+            ) VALUES (?, 'fixture', 'activity', ?, ?, 200, 1)
+            """,
+            [
+                (request_id, model, now_epoch + offset)
+                for request_id, model, offset in rows
+            ],
         )
         connection.commit()
     finally:
@@ -1033,6 +1086,90 @@ class FamilyFilterTests(unittest.TestCase):
         self.assertIsNone(empty["totals"]["cache_hit_rate"])
 
 
+class ActivitySnapshotTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.temp_directory = tempfile.TemporaryDirectory()
+        self.db_path = Path(self.temp_directory.name) / "activity.db"
+        self.now = datetime(2026, 12, 27, 12, 0, 0, tzinfo=timezone.utc)
+        create_activity_fixture(self.db_path, self.now)
+
+    def tearDown(self) -> None:
+        self.temp_directory.cleanup()
+
+    def test_sixty_second_boundary_marks_only_recent_families(self) -> None:
+        snapshot = activity_snapshot(self.db_path, window_seconds=60, now=self.now)
+        self.assertEqual(snapshot["mode"], "activity")
+        self.assertEqual(snapshot["window_seconds"], 60)
+        # A request aged exactly 60 seconds still counts; 61 seconds does not.
+        self.assertEqual(snapshot["families"], ["ds", "claude", "gpt"])
+        self.assertEqual(
+            snapshot["models"],
+            ["deepseek-chat", "claude-opus-5", "gpt-5-codex"],
+        )
+        self.assertEqual(
+            snapshot["freshness"]["latest_request_at"],
+            "2026-12-27T20:00:00+08:00",
+        )
+
+    def test_activity_window_only_widens_the_recency_horizon(self) -> None:
+        # The call takes no statistics range and no family filter, so a wider
+        # window can only pull older requests back into the recency horizon.
+        wide = activity_snapshot(self.db_path, window_seconds=3600, now=self.now)
+        self.assertEqual(
+            wide["families"],
+            ["ds", "claude", "gpt", "grok", "gemini"],
+        )
+        self.assertEqual(
+            wide["models"],
+            [
+                "deepseek-chat",
+                "claude-opus-5",
+                "gpt-5-codex",
+                "grok-4",
+                "gemini-3-pro",
+            ],
+        )
+
+    def test_future_and_unknown_models_never_activate_families(self) -> None:
+        future_db = Path(self.temp_directory.name) / "future.db"
+        create_activity_fixture(
+            future_db,
+            self.now,
+            offsets={
+                "now": 30,
+                "boundary": 31,
+                "recent": 29,
+                "stale": 45,
+                "wide": 50,
+                "unknown": -12,
+                "future": 30,
+            },
+        )
+        snapshot = activity_snapshot(future_db, window_seconds=60, now=self.now)
+        self.assertEqual(snapshot["families"], [])
+        self.assertEqual(snapshot["models"], [])
+        self.assertIsNone(snapshot["freshness"]["latest_request_at"])
+
+    def test_parse_activity_window_defaults_and_bounds(self) -> None:
+        self.assertEqual(parse_activity_window({}), 60)
+        self.assertEqual(parse_activity_window({"window": [""]}), 60)
+        self.assertEqual(parse_activity_window({"window": ["30"]}), 30)
+        self.assertEqual(parse_activity_window({"window": ["3600"]}), 3600)
+        for params in (
+            {"window": ["0"]},
+            {"window": ["abc"]},
+            {"window": ["60s"]},
+            {"window": ["-5"]},
+            {"window": ["3601"]},
+            {"window": ["60", "30"]},
+            {"window": ["60"], "family": ["ds"]},
+            {"family": ["ds"]},
+        ):
+            with self.subTest(params=params):
+                with self.assertRaises(ApiValidationError):
+                    parse_activity_window(params)
+
+
 class HttpApiTests(unittest.TestCase):
     def setUp(self) -> None:
         self.temp_directory = tempfile.TemporaryDirectory()
@@ -1218,6 +1355,85 @@ class HttpApiTests(unittest.TestCase):
                 DashboardRequestHandler,
                 self.db_path,
             )
+
+
+class ActivityApiTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.temp_directory = tempfile.TemporaryDirectory()
+        self.db_path = Path(self.temp_directory.name) / "activity.db"
+        self.settings_path = Path(self.temp_directory.name) / "settings.json"
+        self.settings_path.write_text("{}", encoding="utf-8")
+        self.now = normalize_captured_now(utc_now())
+        create_activity_fixture(
+            self.db_path,
+            self.now,
+            offsets={
+                "now": -2,
+                "boundary": -55,
+                "recent": -40,
+                "stale": -90,
+                "wide": -1800,
+            },
+        )
+        self.server = DashboardHTTPServer(
+            ("127.0.0.1", 0),
+            DashboardRequestHandler,
+            self.db_path,
+            self.settings_path,
+        )
+        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        self.thread.start()
+        self.base_url = f"http://127.0.0.1:{self.server.server_address[1]}"
+
+    def tearDown(self) -> None:
+        self.server.shutdown()
+        self.server.server_close()
+        self.thread.join(timeout=2)
+        self.temp_directory.cleanup()
+
+    def get_json(self, path: str):
+        with urllib.request.urlopen(f"{self.base_url}{path}", timeout=3) as response:
+            return response.status, json.loads(response.read().decode("utf-8"))
+
+    def test_activity_endpoint_reports_recent_families_only(self) -> None:
+        status, payload = self.get_json("/api/activity?window=60")
+        self.assertEqual(status, 200)
+        self.assertEqual(payload["mode"], "activity")
+        self.assertEqual(payload["window_seconds"], 60)
+        self.assertEqual(payload["families"], ["ds", "claude", "gpt"])
+        self.assertEqual(
+            payload["models"],
+            ["deepseek-chat", "claude-opus-5", "gpt-5-codex"],
+        )
+        self.assertIsNotNone(payload["freshness"]["latest_request_at"])
+
+        status, default_payload = self.get_json("/api/activity")
+        self.assertEqual(status, 200)
+        self.assertEqual(default_payload["window_seconds"], 60)
+        self.assertEqual(default_payload["families"], ["ds", "claude", "gpt"])
+
+        status, wide = self.get_json("/api/activity?window=3600")
+        self.assertEqual(status, 200)
+        self.assertEqual(wide["families"], ["ds", "claude", "gpt", "grok", "gemini"])
+
+    def test_activity_endpoint_rejects_ranges_and_invalid_windows(self) -> None:
+        for path, expected_code in [
+            ("/api/activity?window=abc", "invalid_window"),
+            ("/api/activity?window=0", "invalid_window"),
+            ("/api/activity?window=3601", "invalid_window"),
+            ("/api/activity?window=60&family=ds", "unsupported_parameter"),
+            (
+                "/api/activity?window=60&start=2026-12-27&end=2026-12-27",
+                "unsupported_parameter",
+            ),
+            ("/api/activity?window=60&window=30", "duplicate_parameter"),
+        ]:
+            with self.subTest(path=path):
+                with self.assertRaises(urllib.error.HTTPError) as caught:
+                    urllib.request.urlopen(f"{self.base_url}{path}", timeout=3)
+                self.assertEqual(caught.exception.code, 400)
+                payload = json.loads(caught.exception.read().decode("utf-8"))
+                self.assertEqual(payload["error"]["code"], expected_code)
 
 
 if __name__ == "__main__":

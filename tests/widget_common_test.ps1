@@ -543,18 +543,56 @@ try {
     Assert-WidgetEqual (Get-WidgetModelFamily -Model "grok-4") "grok" "grok family"
     Assert-WidgetEqual (Get-WidgetModelFamily -Model "gemini-3-pro") "gemini" "gemini family"
     Assert-WidgetEqual (Get-WidgetModelFamily -Model "o3-mini") $null "unknown family"
-    $families = Get-WidgetActiveFamilies -Models @(
-        [pscustomobject]@{ model = "claude-opus-5-6"; request_count = 3 },
-        [pscustomobject]@{ model = "deepseek-chat"; request_count = 0 },
-        [pscustomobject]@{ model = "gpt-5"; request_count = 1 },
-        [pscustomobject]@{ model = "gpt-5-mini"; request_count = 2 },
-        [pscustomobject]@{ model = "glm-4"; request_count = 5 }
+    $families = Get-WidgetRecentFamilies -Models @(
+        "claude-opus-5-6"
+        "gpt-5"
+        "gpt-5-mini"
+        "glm-4"
     )
-    Assert-WidgetEqual (@($families) -join ",") "claude,gpt" "only active known families"
-    Assert-WidgetEqual (Get-WidgetActiveFamilies -Models @()).Count 0 "no models means no active families"
+    Assert-WidgetEqual (@($families) -join ",") "claude,gpt" "only known families are recent"
+    $objectFamilies = Get-WidgetRecentFamilies -Models @(
+        [pscustomobject]@{ model = "deepseek-v3" },
+        [pscustomobject]@{ model = "gemini-3-pro" }
+    )
+    Assert-WidgetEqual (@($objectFamilies) -join ",") "ds,gemini" "object models accepted"
+    Assert-WidgetEqual @(Get-WidgetRecentFamilies -Models @()).Count 0 "no models means no recent families"
     $usageJson = '{"totals":{"total_tokens":1000,"cache_hit_rate":0.5,"cost_cny":1.0},"by_model":[{"model":"claude-opus-5-6","request_count":2},{"model":"deepseek-v3","request_count":4},{"model":"gpt-5","request_count":0},{"model":"grok-4","request_count":1},{"model":"gemini-3-pro","request_count":3}]}'
     $parsedUsage = ConvertFrom-WidgetUsageJson -Json $usageJson
-    Assert-WidgetEqual (@($parsedUsage.ActiveFamilies) -join ",") "claude,ds,grok,gemini" "parsed active families stay flat"
+    Assert-WidgetTrue (-not $parsedUsage.PSObject.Properties["ActiveFamilies"]) "period totals never derive avatar activity"
+    Complete-WidgetTest
+
+    Start-WidgetTest "parses recent activity from request timestamps"
+    $activityJson = '{"mode":"activity","window_seconds":60,"families":["ds","gpt"],"models":["DeepSeek-Flash","gpt-6.3-astra"],"generated_at":"2027-01-02T08:00:00Z","freshness":{"latest_request_at":"2027-01-02T07:59:58Z"}}'
+    $activity = ConvertFrom-WidgetActivityJson -Json $activityJson
+    Assert-WidgetEqual $activity.WindowSeconds 60 "activity window"
+    Assert-WidgetEqual (@($activity.Models) -join ",") "DeepSeek-Flash,gpt-6.3-astra" "activity models"
+    Assert-WidgetEqual (@($activity.Families) -join ",") "ds,gpt" "activity families follow the model mapping"
+    Assert-WidgetEqual $activity.GeneratedAt "2027-01-02T08:00:00Z" "activity generated_at"
+    Assert-WidgetEqual $activity.LatestRequestAt "2027-01-02T07:59:58Z" "activity freshness"
+    $emptyActivity = ConvertFrom-WidgetActivityJson -Json '{"mode":"activity","window_seconds":60,"families":[],"models":[]}'
+    Assert-WidgetEqual @($emptyActivity.Families).Count 0 "empty activity has no families"
+    Assert-WidgetEqual (@($emptyActivity.Models) -join ",") "" "empty activity has no models"
+    $failedMissingActivityModels = $false
+    try {
+        ConvertFrom-WidgetActivityJson -Json '{"window_seconds":60}' | Out-Null
+    } catch {
+        $failedMissingActivityModels = $true
+    }
+    Assert-WidgetTrue $failedMissingActivityModels "activity payload without models should throw"
+    $failedBadActivityWindow = $false
+    try {
+        ConvertFrom-WidgetActivityJson -Json '{"window_seconds":0,"models":["gpt-5"]}' | Out-Null
+    } catch {
+        $failedBadActivityWindow = $true
+    }
+    Assert-WidgetTrue $failedBadActivityWindow "activity payload with a zero window should throw"
+    $failedInvalidActivityJson = $false
+    try {
+        ConvertFrom-WidgetActivityJson -Json "{not-json" | Out-Null
+    } catch {
+        $failedInvalidActivityJson = $true
+    }
+    Assert-WidgetTrue $failedInvalidActivityJson "invalid activity JSON should throw"
     Complete-WidgetTest
 
     Start-WidgetTest "normalizes multi-select model filters"
