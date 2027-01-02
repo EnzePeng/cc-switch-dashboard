@@ -458,11 +458,28 @@ function Update-WidgetCue {
 }
 
 $script:MascotDefinitions = [ordered]@{
-    MascotDs = @{ Family = "ds"; Name = "DeepSeek" }
-    MascotClaude = @{ Family = "claude"; Name = "Claude" }
-    MascotGpt = @{ Family = "gpt"; Name = "GPT" }
-    MascotGrok = @{ Family = "grok"; Name = "Grok" }
-    MascotGemini = @{ Family = "gemini"; Name = "Gemini" }
+    MascotDs = @{
+        Family = "ds"; Name = "DeepSeek"; Glow = "MascotDsGlow"
+        IdlePlate = "#DCE8FF"; ActivePlate = "#2A4BE6"; ActiveRing = "#1B39C8"
+    }
+    MascotClaude = @{
+        Family = "claude"; Name = "Claude"; Glow = "MascotClaudeGlow"
+        IdlePlate = "#FFE8D9"; ActivePlate = "#F45806"; ActiveRing = "#D9430A"
+    }
+    MascotGpt = @{
+        Family = "gpt"; Name = "GPT"; Glow = "MascotGptGlow"
+        IdlePlate = "#E4D9FF"; ActivePlate = "#6B46E0"; ActiveRing = "#5B2BD6"
+        ArtOutline = "MascotGptBody"; IdleOutline = "#C9B6F5"; ActiveOutline = "#5B2BD6"
+        IdleOutlineThickness = 1.2; ActiveOutlineThickness = 2
+    }
+    MascotGrok = @{
+        Family = "grok"; Name = "Grok"; Glow = "MascotGrokGlow"
+        IdlePlate = "#DADAE3"; ActivePlate = "#23232B"; ActiveRing = "#101016"
+    }
+    MascotGemini = @{
+        Family = "gemini"; Name = "Gemini"; Glow = "MascotGeminiGlow"
+        IdlePlate = "#E6D8FF"; ActivePlate = "#5C26C6"; ActiveRing = "#5A21C8"
+    }
 }
 
 function Set-WidgetMascotState {
@@ -482,6 +499,9 @@ function Set-WidgetMascotState {
         $def = $script:MascotDefinitions[$controlName]
         $selected = $filter -contains $def.Family
         $active = $Families -contains $def.Family
+        # A family with requests keeps the vivid treatment unless an exclusive
+        # filter selection is already dimming its avatar.
+        $highlight = $active -and (-not $filtering -or $selected)
         if ($filtering) {
             $element.Opacity = if ($selected) { 1.0 } else { 0.4 }
             $element.BorderBrush = if ($selected) {
@@ -503,9 +523,32 @@ function Set-WidgetMascotState {
             }
         } else {
             $element.Opacity = if ($active) { 1.0 } else { 0.32 }
-            $element.BorderBrush = $script:WidgetBrushConverter.ConvertFromString("#FFFFFF")
-            $element.BorderThickness = New-Object System.Windows.Thickness 1.5
+            $ring = if ($active) { [string]$def.ActiveRing } else { "#FFFFFF" }
+            $element.BorderBrush = $script:WidgetBrushConverter.ConvertFromString($ring)
+            $element.BorderThickness = if ($active) {
+                New-Object System.Windows.Thickness 2
+            } else {
+                New-Object System.Windows.Thickness 1.5
+            }
             $stateText = if ($active) { "正在使用，点击只看该模型" } else { "未使用，点击只看该模型" }
+        }
+        $plate = if ($highlight) { [string]$def.ActivePlate } else { [string]$def.IdlePlate }
+        $element.Background = $script:WidgetBrushConverter.ConvertFromString($plate)
+        if ($def.ContainsKey("ArtOutline")) {
+            $artOutline = $script:Window.FindName([string]$def.ArtOutline)
+            if ($null -ne $artOutline) {
+                $outline = if ($highlight) { [string]$def.ActiveOutline } else { [string]$def.IdleOutline }
+                $artOutline.Stroke = $script:WidgetBrushConverter.ConvertFromString($outline)
+                $artOutline.StrokeThickness = if ($highlight) {
+                    [double]$def.ActiveOutlineThickness
+                } else {
+                    [double]$def.IdleOutlineThickness
+                }
+            }
+        }
+        $glow = $script:Window.FindName([string]$def.Glow)
+        if ($null -ne $glow) {
+            $glow.Opacity = if ($highlight) { 1.0 } else { 0.0 }
         }
         $element.ToolTip = "$($def.Name) · $stateText"
     }
@@ -1351,112 +1394,178 @@ function Initialize-WidgetWindow {
                             Margin="3,0,0,0"
                             Orientation="Horizontal"
                             VerticalAlignment="Center">
-                    <Border x:Name="MascotDs"
-                            Width="16"
-                            Height="16"
-                            CornerRadius="8"
-                            Background="#DCE8FF"
-                            BorderBrush="#FFFFFF"
-                            BorderThickness="1.5"
-                            Opacity="0.32"
-                            ToolTip="DeepSeek · 点击筛选">
-                        <Viewbox Stretch="Uniform">
-                            <Canvas Width="24" Height="24">
-                                <Ellipse Canvas.Left="2" Canvas.Top="2" Width="20" Height="21" Fill="#5B7AE6" />
-                                <Ellipse Canvas.Left="5.5" Canvas.Top="8.5" Width="13" Height="12.5" Fill="#FFEADF" />
-                                <Path Data="M3,12 C3,5.5 7,2.5 12,2.5 C17,2.5 21,5.5 21,12 C19,8.5 16.5,7.5 14,7.5 C14,9.5 12.5,10.5 11,10.5 C11,8.5 10.2,6.5 9.2,5.5 C8,8.5 6,10.5 3,12 Z" Fill="#5674E6" />
-                                <Path Data="M4,7.5 C6.5,1.5 17.5,1.5 20,7.5" Stroke="#FFFFFF" StrokeThickness="3" StrokeStartLineCap="Round" StrokeEndLineCap="Round" />
-                                <Ellipse Canvas.Left="7.3" Canvas.Top="13" Width="2.4" Height="3.2" Fill="#263A99" />
-                                <Ellipse Canvas.Left="14.3" Canvas.Top="13" Width="2.4" Height="3.2" Fill="#263A99" />
-                            </Canvas>
-                        </Viewbox>
-                    </Border>
-                    <Border x:Name="MascotClaude"
-                            Width="16"
-                            Height="16"
-                            Margin="-5,0,0,0"
-                            CornerRadius="8"
-                            Background="#FFE8D9"
-                            BorderBrush="#FFFFFF"
-                            BorderThickness="1.5"
-                            Opacity="0.32"
-                            ToolTip="Claude · 点击筛选">
-                        <Viewbox Stretch="Uniform">
-                            <Canvas Width="24" Height="24">
-                                <Ellipse Canvas.Left="2" Canvas.Top="2" Width="20" Height="21" Fill="#FF8A4C" />
-                                <Ellipse Canvas.Left="5.5" Canvas.Top="8.5" Width="13" Height="12.5" Fill="#FFEADF" />
-                                <Path Data="M3,12.5 C3,5.5 7,2.5 12,2.5 C17,2.5 21,5.5 21,12.5 C19,9 16,7.5 13.5,7.5 C13.5,9.5 12,10.5 10.5,10.5 C10.5,8.5 9.5,6.5 8.5,5.5 C7.2,8.5 5.5,10.5 3,12.5 Z" Fill="#F2743B" />
-                                <Ellipse Canvas.Left="15.5" Canvas.Top="1" Width="6.2" Height="6.2" Fill="#FFC857" />
-                                <Ellipse Canvas.Left="17.4" Canvas.Top="2.9" Width="2.4" Height="2.4" Fill="#E8931A" />
-                                <Ellipse Canvas.Left="7.3" Canvas.Top="13" Width="2.4" Height="3.2" Fill="#A8451C" />
-                                <Ellipse Canvas.Left="14.3" Canvas.Top="13" Width="2.4" Height="3.2" Fill="#A8451C" />
-                            </Canvas>
-                        </Viewbox>
-                    </Border>
-                    <Border x:Name="MascotGpt"
-                            Width="16"
-                            Height="16"
-                            Margin="-5,0,0,0"
-                            CornerRadius="8"
-                            Background="#E4D9FF"
-                            BorderBrush="#FFFFFF"
-                            BorderThickness="1.5"
-                            Opacity="0.32"
-                            ToolTip="GPT · 点击筛选">
-                        <Viewbox Stretch="Uniform">
-                            <Canvas Width="24" Height="24">
-                                <Path Data="M5.5,6.8 L6.8,1.2 L10.4,4 Z" Fill="#EFD7A6" />
-                                <Path Data="M18.5,6.8 L17.2,1.2 L13.6,4 Z" Fill="#EFD7A6" />
-                                <Ellipse Canvas.Left="2" Canvas.Top="3" Width="20" Height="20" Fill="#FCF9FF" Stroke="#C9B6F5" StrokeThickness="1.2" />
-                                <Ellipse Canvas.Left="5.5" Canvas.Top="9" Width="13" Height="12" Fill="#FFF0E8" />
-                                <Path Data="M3.5,13 C3.5,6.5 7,3.5 12,3.5 C17,3.5 20.5,6.5 20.5,13 C18.5,9.5 16,8.5 13.5,8.5 C13.5,10.5 12,11.5 10.5,11.5 C10.5,9.5 9.5,7.5 8.5,6.5 C7.2,9.5 5.5,11.5 3.5,13 Z" Fill="#FFFFFF" Stroke="#D6C8F8" StrokeThickness="0.8" />
-                                <Ellipse Canvas.Left="7.3" Canvas.Top="13.5" Width="2.4" Height="3.2" Fill="#8B6FE6" />
-                                <Ellipse Canvas.Left="14.3" Canvas.Top="13.5" Width="2.4" Height="3.2" Fill="#8B6FE6" />
-                            </Canvas>
-                        </Viewbox>
-                    </Border>
-                    <Border x:Name="MascotGrok"
-                            Width="16"
-                            Height="16"
-                            Margin="-5,0,0,0"
-                            CornerRadius="8"
-                            Background="#DADAE3"
-                            BorderBrush="#FFFFFF"
-                            BorderThickness="1.5"
-                            Opacity="0.32"
-                            ToolTip="Grok · 点击筛选">
-                        <Viewbox Stretch="Uniform">
-                            <Canvas Width="24" Height="24">
-                                <Ellipse Canvas.Left="2" Canvas.Top="2" Width="20" Height="21" Fill="#2B2B33" />
-                                <Ellipse Canvas.Left="5.5" Canvas.Top="8.5" Width="13" Height="12.5" Fill="#F4EDE6" />
-                                <Path Data="M3,12 C3,5.5 7,2.5 12,2.5 C17,2.5 21,5.5 21,12 C19,8.5 16.5,7.5 14,7.5 C14,9.5 12.5,10.5 11,10.5 C11,8.5 10.2,6.5 9.2,5.5 C8,8.5 6,10.5 3,12 Z" Fill="#1C1C24" />
-                                <Path Data="M6.5,11.2 L9.4,9.2 M17.5,11.2 L14.6,9.2" Stroke="#E8E8F2" StrokeThickness="1.6" StrokeStartLineCap="Round" StrokeEndLineCap="Round" />
-                                <Ellipse Canvas.Left="7.3" Canvas.Top="13" Width="2.4" Height="3.2" Fill="#1C1C24" />
-                                <Ellipse Canvas.Left="14.3" Canvas.Top="13" Width="2.4" Height="3.2" Fill="#1C1C24" />
-                            </Canvas>
-                        </Viewbox>
-                    </Border>
-                    <Border x:Name="MascotGemini"
-                            Width="16"
-                            Height="16"
-                            Margin="-5,0,0,0"
-                            CornerRadius="8"
-                            Background="#E6D8FF"
-                            BorderBrush="#FFFFFF"
-                            BorderThickness="1.5"
-                            Opacity="0.32"
-                            ToolTip="Gemini · 点击筛选">
-                        <Viewbox Stretch="Uniform">
-                            <Canvas Width="24" Height="24">
-                                <Ellipse Canvas.Left="2" Canvas.Top="2" Width="20" Height="21" Fill="#5B2E9E" />
-                                <Ellipse Canvas.Left="5.5" Canvas.Top="8.5" Width="13" Height="12.5" Fill="#FFEADF" />
-                                <Path Data="M3,12.5 C3,5.5 7,2.5 12,2.5 C17,2.5 21,5.5 21,12.5 C19,9 16,7.5 13.5,7.5 C13.5,9.5 12,10.5 10.5,10.5 C10.5,8.5 9.5,6.5 8.5,5.5 C7.2,8.5 5.5,10.5 3,12.5 Z" Fill="#7C3FD1" />
-                                <Path Data="M18.2,0.8 L19.3,3.1 L21.6,4.2 L19.3,5.3 L18.2,7.6 L17.1,5.3 L14.8,4.2 L17.1,3.1 Z" Fill="#FFE08A" />
-                                <Ellipse Canvas.Left="7.3" Canvas.Top="13" Width="2.4" Height="3.2" Fill="#3E1F7A" />
-                                <Ellipse Canvas.Left="14.3" Canvas.Top="13" Width="2.4" Height="3.2" Fill="#3E1F7A" />
-                            </Canvas>
-                        </Viewbox>
-                    </Border>
+                    <Grid Width="16" Height="16">
+                        <Ellipse x:Name="MascotDsGlow"
+                                 Margin="-3"
+                                 Opacity="0"
+                                 IsHitTestVisible="False">
+                            <Ellipse.Fill>
+                                <RadialGradientBrush>
+                                    <GradientStop Color="#00405FE8" Offset="0.62" />
+                                    <GradientStop Color="#40405FE8" Offset="0.9" />
+                                    <GradientStop Color="#00405FE8" Offset="1" />
+                                </RadialGradientBrush>
+                            </Ellipse.Fill>
+                        </Ellipse>
+                        <Border x:Name="MascotDs"
+                                Width="16"
+                                Height="16"
+                                CornerRadius="8"
+                                Background="#DCE8FF"
+                                BorderBrush="#FFFFFF"
+                                BorderThickness="1.5"
+                                Opacity="0.32"
+                                ToolTip="DeepSeek · 点击筛选">
+                            <Viewbox Stretch="Uniform">
+                                <Canvas Width="24" Height="24">
+                                    <Ellipse Canvas.Left="2" Canvas.Top="2" Width="20" Height="21" Fill="#5B7AE6" />
+                                    <Ellipse Canvas.Left="5.5" Canvas.Top="8.5" Width="13" Height="12.5" Fill="#FFEADF" />
+                                    <Path Data="M3,12 C3,5.5 7,2.5 12,2.5 C17,2.5 21,5.5 21,12 C19,8.5 16.5,7.5 14,7.5 C14,9.5 12.5,10.5 11,10.5 C11,8.5 10.2,6.5 9.2,5.5 C8,8.5 6,10.5 3,12 Z" Fill="#5674E6" />
+                                    <Path Data="M4,7.5 C6.5,1.5 17.5,1.5 20,7.5" Stroke="#FFFFFF" StrokeThickness="3" StrokeStartLineCap="Round" StrokeEndLineCap="Round" />
+                                    <Ellipse Canvas.Left="7.3" Canvas.Top="13" Width="2.4" Height="3.2" Fill="#263A99" />
+                                    <Ellipse Canvas.Left="14.3" Canvas.Top="13" Width="2.4" Height="3.2" Fill="#263A99" />
+                                </Canvas>
+                            </Viewbox>
+                        </Border>
+                    </Grid>
+                    <Grid Width="16" Height="16" Margin="-5,0,0,0">
+                        <Ellipse x:Name="MascotClaudeGlow"
+                                 Margin="-3"
+                                 Opacity="0"
+                                 IsHitTestVisible="False">
+                            <Ellipse.Fill>
+                                <RadialGradientBrush>
+                                    <GradientStop Color="#00F47026" Offset="0.62" />
+                                    <GradientStop Color="#40F47026" Offset="0.9" />
+                                    <GradientStop Color="#00F47026" Offset="1" />
+                                </RadialGradientBrush>
+                            </Ellipse.Fill>
+                        </Ellipse>
+                        <Border x:Name="MascotClaude"
+                                Width="16"
+                                Height="16"
+                                CornerRadius="8"
+                                Background="#FFE8D9"
+                                BorderBrush="#FFFFFF"
+                                BorderThickness="1.5"
+                                Opacity="0.32"
+                                ToolTip="Claude · 点击筛选">
+                            <Viewbox Stretch="Uniform">
+                                <Canvas Width="24" Height="24">
+                                    <Ellipse Canvas.Left="2" Canvas.Top="2" Width="20" Height="21" Fill="#FF8A4C" />
+                                    <Ellipse Canvas.Left="5.5" Canvas.Top="8.5" Width="13" Height="12.5" Fill="#FFEADF" />
+                                    <Path Data="M3,12.5 C3,5.5 7,2.5 12,2.5 C17,2.5 21,5.5 21,12.5 C19,9 16,7.5 13.5,7.5 C13.5,9.5 12,10.5 10.5,10.5 C10.5,8.5 9.5,6.5 8.5,5.5 C7.2,8.5 5.5,10.5 3,12.5 Z" Fill="#F2743B" />
+                                    <Ellipse Canvas.Left="15.5" Canvas.Top="1" Width="6.2" Height="6.2" Fill="#FFC857" />
+                                    <Ellipse Canvas.Left="17.4" Canvas.Top="2.9" Width="2.4" Height="2.4" Fill="#E8931A" />
+                                    <Ellipse Canvas.Left="7.3" Canvas.Top="13" Width="2.4" Height="3.2" Fill="#A8451C" />
+                                    <Ellipse Canvas.Left="14.3" Canvas.Top="13" Width="2.4" Height="3.2" Fill="#A8451C" />
+                                </Canvas>
+                            </Viewbox>
+                        </Border>
+                    </Grid>
+                    <Grid Width="16" Height="16" Margin="-5,0,0,0">
+                        <Ellipse x:Name="MascotGptGlow"
+                                 Margin="-3"
+                                 Opacity="0"
+                                 IsHitTestVisible="False">
+                            <Ellipse.Fill>
+                                <RadialGradientBrush>
+                                    <GradientStop Color="#007C52E8" Offset="0.62" />
+                                    <GradientStop Color="#407C52E8" Offset="0.9" />
+                                    <GradientStop Color="#007C52E8" Offset="1" />
+                                </RadialGradientBrush>
+                            </Ellipse.Fill>
+                        </Ellipse>
+                        <Border x:Name="MascotGpt"
+                                Width="16"
+                                Height="16"
+                                CornerRadius="8"
+                                Background="#E4D9FF"
+                                BorderBrush="#FFFFFF"
+                                BorderThickness="1.5"
+                                Opacity="0.32"
+                                ToolTip="GPT · 点击筛选">
+                            <Viewbox Stretch="Uniform">
+                                <Canvas Width="24" Height="24">
+                                    <Path Data="M5.5,6.8 L6.8,1.2 L10.4,4 Z" Fill="#EFD7A6" />
+                                    <Path Data="M18.5,6.8 L17.2,1.2 L13.6,4 Z" Fill="#EFD7A6" />
+                                    <Ellipse x:Name="MascotGptBody" Canvas.Left="2" Canvas.Top="3" Width="20" Height="20" Fill="#FCF9FF" Stroke="#C9B6F5" StrokeThickness="1.2" />
+                                    <Ellipse Canvas.Left="5.5" Canvas.Top="9" Width="13" Height="12" Fill="#FFF0E8" />
+                                    <Path Data="M3.5,13 C3.5,6.5 7,3.5 12,3.5 C17,3.5 20.5,6.5 20.5,13 C18.5,9.5 16,8.5 13.5,8.5 C13.5,10.5 12,11.5 10.5,11.5 C10.5,9.5 9.5,7.5 8.5,6.5 C7.2,9.5 5.5,11.5 3.5,13 Z" Fill="#FFFFFF" Stroke="#D6C8F8" StrokeThickness="0.8" />
+                                    <Ellipse Canvas.Left="7.3" Canvas.Top="13.5" Width="2.4" Height="3.2" Fill="#8B6FE6" />
+                                    <Ellipse Canvas.Left="14.3" Canvas.Top="13.5" Width="2.4" Height="3.2" Fill="#8B6FE6" />
+                                </Canvas>
+                            </Viewbox>
+                        </Border>
+                    </Grid>
+                    <Grid Width="16" Height="16" Margin="-5,0,0,0">
+                        <Ellipse x:Name="MascotGrokGlow"
+                                 Margin="-3"
+                                 Opacity="0"
+                                 IsHitTestVisible="False">
+                            <Ellipse.Fill>
+                                <RadialGradientBrush>
+                                    <GradientStop Color="#003F3F4C" Offset="0.62" />
+                                    <GradientStop Color="#403F3F4C" Offset="0.9" />
+                                    <GradientStop Color="#003F3F4C" Offset="1" />
+                                </RadialGradientBrush>
+                            </Ellipse.Fill>
+                        </Ellipse>
+                        <Border x:Name="MascotGrok"
+                                Width="16"
+                                Height="16"
+                                CornerRadius="8"
+                                Background="#DADAE3"
+                                BorderBrush="#FFFFFF"
+                                BorderThickness="1.5"
+                                Opacity="0.32"
+                                ToolTip="Grok · 点击筛选">
+                            <Viewbox Stretch="Uniform">
+                                <Canvas Width="24" Height="24">
+                                    <Ellipse Canvas.Left="2" Canvas.Top="2" Width="20" Height="21" Fill="#2B2B33" />
+                                    <Ellipse Canvas.Left="5.5" Canvas.Top="8.5" Width="13" Height="12.5" Fill="#F4EDE6" />
+                                    <Path Data="M3,12 C3,5.5 7,2.5 12,2.5 C17,2.5 21,5.5 21,12 C19,8.5 16.5,7.5 14,7.5 C14,9.5 12.5,10.5 11,10.5 C11,8.5 10.2,6.5 9.2,5.5 C8,8.5 6,10.5 3,12 Z" Fill="#1C1C24" />
+                                    <Path Data="M6.5,11.2 L9.4,9.2 M17.5,11.2 L14.6,9.2" Stroke="#E8E8F2" StrokeThickness="1.6" StrokeStartLineCap="Round" StrokeEndLineCap="Round" />
+                                    <Ellipse Canvas.Left="7.3" Canvas.Top="13" Width="2.4" Height="3.2" Fill="#1C1C24" />
+                                    <Ellipse Canvas.Left="14.3" Canvas.Top="13" Width="2.4" Height="3.2" Fill="#1C1C24" />
+                                </Canvas>
+                            </Viewbox>
+                        </Border>
+                    </Grid>
+                    <Grid Width="16" Height="16" Margin="-5,0,0,0">
+                        <Ellipse x:Name="MascotGeminiGlow"
+                                 Margin="-3"
+                                 Opacity="0"
+                                 IsHitTestVisible="False">
+                            <Ellipse.Fill>
+                                <RadialGradientBrush>
+                                    <GradientStop Color="#007A3FE0" Offset="0.62" />
+                                    <GradientStop Color="#407A3FE0" Offset="0.9" />
+                                    <GradientStop Color="#007A3FE0" Offset="1" />
+                                </RadialGradientBrush>
+                            </Ellipse.Fill>
+                        </Ellipse>
+                        <Border x:Name="MascotGemini"
+                                Width="16"
+                                Height="16"
+                                CornerRadius="8"
+                                Background="#E6D8FF"
+                                BorderBrush="#FFFFFF"
+                                BorderThickness="1.5"
+                                Opacity="0.32"
+                                ToolTip="Gemini · 点击筛选">
+                            <Viewbox Stretch="Uniform">
+                                <Canvas Width="24" Height="24">
+                                    <Ellipse Canvas.Left="2" Canvas.Top="2" Width="20" Height="21" Fill="#5B2E9E" />
+                                    <Ellipse Canvas.Left="5.5" Canvas.Top="8.5" Width="13" Height="12.5" Fill="#FFEADF" />
+                                    <Path Data="M3,12.5 C3,5.5 7,2.5 12,2.5 C17,2.5 21,5.5 21,12.5 C19,9 16,7.5 13.5,7.5 C13.5,9.5 12,10.5 10.5,10.5 C10.5,8.5 9.5,6.5 8.5,5.5 C7.2,8.5 5.5,10.5 3,12.5 Z" Fill="#7C3FD1" />
+                                    <Path Data="M18.2,0.8 L19.3,3.1 L21.6,4.2 L19.3,5.3 L18.2,7.6 L17.1,5.3 L14.8,4.2 L17.1,3.1 Z" Fill="#FFE08A" />
+                                    <Ellipse Canvas.Left="7.3" Canvas.Top="13" Width="2.4" Height="3.2" Fill="#3E1F7A" />
+                                    <Ellipse Canvas.Left="14.3" Canvas.Top="13" Width="2.4" Height="3.2" Fill="#3E1F7A" />
+                                </Canvas>
+                            </Viewbox>
+                        </Border>
+                    </Grid>
                 </StackPanel>
             </Grid>
             <Grid Grid.Row="1" Grid.Column="0" Grid.ColumnSpan="3" Margin="5,0,0,0">

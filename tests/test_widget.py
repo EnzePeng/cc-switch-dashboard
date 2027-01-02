@@ -8,6 +8,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 TEST_SCRIPT = ROOT / "tests" / "widget_common_test.ps1"
+MASCOT_TEST_SCRIPT = ROOT / "tests" / "widget_mascot_test.ps1"
 WIDGET_SCRIPT = ROOT / "widget" / "widget.ps1"
 WIDGET_MANAGER = ROOT / "widget" / "manage-widget.ps1"
 WIDGET_SUPERVISOR = ROOT / "widget" / "widget-supervisor.ps1"
@@ -38,6 +39,28 @@ class WidgetCommonTests(unittest.TestCase):
         self.assertGreaterEqual(len(payload["passed"]), 10)
         self.assertEqual(payload["failed"], [])
 
+    def test_widget_mascot_active_and_filter_states(self) -> None:
+        completed = subprocess.run(
+            [
+                "powershell.exe",
+                "-NoProfile",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-File",
+                str(MASCOT_TEST_SCRIPT),
+            ],
+            cwd=ROOT,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            timeout=60,
+            check=False,
+        )
+        self.assertEqual(completed.returncode, 0, completed.stderr)
+        payload = json.loads(completed.stdout)
+        self.assertGreaterEqual(len(payload["passed"]), 3)
+        self.assertEqual(payload["failed"], [])
+
     def test_widget_uses_api_and_separate_scheduled_task(self) -> None:
         widget = WIDGET_SCRIPT.read_text(encoding="utf-8")
         manager = WIDGET_MANAGER.read_text(encoding="utf-8")
@@ -50,6 +73,15 @@ class WidgetCommonTests(unittest.TestCase):
         self.assertIn('CornerRadius="14"', widget)
         for mascot in ("MascotDs", "MascotClaude", "MascotGpt", "MascotGrok", "MascotGemini"):
             self.assertIn(f'x:Name="{mascot}"', widget)
+            self.assertIn(f'x:Name="{mascot}Glow"', widget)
+        mascot_order = [
+            widget.index(f'x:Name="{mascot}Glow"')
+            for mascot in ("MascotDs", "MascotClaude", "MascotGpt", "MascotGrok", "MascotGemini")
+        ]
+        self.assertEqual(mascot_order, sorted(mascot_order), "mascot order changed")
+        self.assertIn("ActivePlate", widget)
+        self.assertIn("ActiveRing", widget)
+        self.assertIn("MascotGptBody", widget)
         self.assertIn("Toggle-WidgetModelFilter", widget)
         self.assertIn("family=$filterFamilies", widget)
         self.assertIn("模型筛选", widget)
